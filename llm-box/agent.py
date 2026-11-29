@@ -1068,6 +1068,7 @@ class Agent:
         if not rows:
             return "No newly resolved predictions."
         lines = []
+        latest_resolved = None
         for row in rows:
             self.kb.x(
                 "INSERT OR REPLACE INTO prediction_daily_observations(metric_date, horizon, ts, data) "
@@ -1081,6 +1082,28 @@ class Agent:
                 f"depth {row.get('depth_hits') or 0}/{row.get('depth_misses') or 0}, "
                 f"mean confidence {row.get('mean_sequence_confidence') or 0:.3f}"
             )
+            resolved = (row.get("sequence_hits") or 0) + (row.get("sequence_misses") or 0)
+            if resolved and latest_resolved is None:
+                latest_resolved = row
+        if latest_resolved:
+            key = (
+                f"prediction_metrics_lead:{latest_resolved['metric_date']}:"
+                f"{latest_resolved['horizon']}"
+            )
+            if self.kb.get(key) is None:
+                hits = latest_resolved.get("sequence_hits") or 0
+                misses = latest_resolved.get("sequence_misses") or 0
+                self.kb.add_lead(
+                    "Prediction aggregates now include "
+                    f"{hits + misses} resolved horizon-{latest_resolved['horizon']} cases "
+                    f"for {latest_resolved['metric_date']}. Compare sequence, rate and depth accuracy "
+                    "by confidence bucket and evidence age, then identify a bounded, falsifiable "
+                    "RateCue preparation experiment that preserves all fresh-evidence switching gates.",
+                    "resolved aggregate prediction metrics became available",
+                    5,
+                    force=True,
+                )
+                self.kb.set(key, time.time())
         return f"{len(rows)} daily prediction metric row(s):\n" + "\n".join(lines[-20:])
 
     def observe(self):
