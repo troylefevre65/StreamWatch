@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only
 """StreamWatch collector for the macOS streaming appliance.
 
 Continuously records, into one SQLite database:
@@ -112,6 +113,14 @@ CREATE INDEX IF NOT EXISTS prediction_events_pending
 CREATE INDEX IF NOT EXISTS prediction_events_anchor
   ON prediction_events(anchor_playback_id);
 
+-- What Music itself logged about a queue item before it played. stage 'queued' is the highest eligible
+-- lossless variant, logged when the item is queued; 'prebuffered' is the variant Music chose, logged when it
+-- starts buffering the item (seconds before a natural track change). Scored against the item's first report.
+CREATE TABLE IF NOT EXISTS queue_predictions(
+  id INTEGER PRIMARY KEY, ts REAL NOT NULL, lifecycle TEXT NOT NULL, stage TEXT NOT NULL,
+  sample_rate_hz REAL, bit_depth INTEGER);
+CREATE INDEX IF NOT EXISTS queue_predictions_lc ON queue_predictions(lifecycle, ts);
+
 CREATE TABLE IF NOT EXISTS device_state(
   id INTEGER PRIMARY KEY, ts REAL NOT NULL, name TEXT, sample_rate_hz REAL, transport TEXT,
   output_channels INTEGER, raw_json TEXT);
@@ -120,25 +129,45 @@ CREATE INDEX IF NOT EXISTS device_state_ts ON device_state(ts);
 CREATE TABLE IF NOT EXISTS collector_health(ts REAL NOT NULL, component TEXT, message TEXT);
 
 -- One row per observed track start comparing three methods for the same play:
---   decoder_*  RateCue's method: the fpfs report whose lifecycle started nearest the estimated playback start
---              (est_start = observed time - player position), within 30 s; decoder_competing > 1 means other
---              lifecycles started within 3 s of the nearest one (RateCue's ambiguity margin).
+--   decoder_*  RateCue's method: the fpfs report logged nearest the estimated playback start
+--              (est_start = observed time - player position), from 3 s before to 8 s after it. Music logs the
+--              report at the audible boundary; the lifecycle itself can start buffering minutes earlier, so its
+--              start time does not place the track. A report with a rate but no depth is a lossy rendition.
+--              decoder_competing > 1 means other lifecycles started within 3 s of the selected one's start.
 --   ls_*       LosslessSwitcher's method: nearest Music 'audioCapabilities' line within 20 s.
---   ratecue_*  what the RateCue menu app displayed when the track ended (or now, for the current track).
+--   ratecue_*  the last thing the RateCue menu app displayed while this track was current: the latest snapshot
+--              taken between this track's est_start and the next track's est_start. RateCue stamps a snapshot
+--              to the whole second, so both ends are a second early: a snapshot within a second of a boundary
+--              is nearly always the new track's first, and a later one in the same track supersedes it.
+-- A track runs from its est_start to the next one's. The collector sees a track change up to a poll late, so
+-- its own observation time is not the boundary: using it credits the next track's first snapshot to this one.
+-- Two rows are not plays of their own: Music showing the previous track with the new position for a moment
+-- (a start within 3 s of the next one, for a different track), and one play recorded twice. Tracks are told
+-- apart by duration, which is not private; a track skipped within 3 s is dropped by the same rule.
 -- stream_* prefers the decoder report, then the best other log source. None of these is independent ground truth.
 -- (SQLite cannot reference the outer row in a correlated subquery's ORDER BY, hence the window functions.)
 DROP VIEW IF EXISTS track_formats;
 CREATE VIEW track_formats AS
-WITH starts AS (
-  SELECT p.id, p.ts, p.duration, p.position, p.track_class,
-         p.ts - CASE WHEN p.position BETWEEN 0 AND 86400 THEN p.position ELSE 0 END AS est_start,
-         min(coalesce(lead(p.ts) OVER (ORDER BY p.ts), 1e12), p.ts + coalesce(p.duration, 600) + 10) AS end_ts
+WITH observed AS (
+  SELECT p.id, p.ts, p.duration, p.position, p.track_class, coalesce(p.duration, -1) AS track,
+         p.ts - CASE WHEN p.position BETWEEN 0 AND 86400 THEN p.position ELSE 0 END AS est_start
   FROM playback_events p WHERE p.kind = 'track_start'),
+neighbors AS (
+  SELECT o.*, lead(o.est_start) OVER (ORDER BY o.ts) AS next_est, lead(o.track) OVER (ORDER BY o.ts) AS next_track,
+         lag(o.est_start) OVER (ORDER BY o.ts) AS prev_est, lag(o.track) OVER (ORDER BY o.ts) AS prev_track
+  FROM observed o),
+starts AS (
+  SELECT n.id, n.ts, n.duration, n.position, n.track_class, n.est_start,
+         min(coalesce(lead(n.est_start) OVER (ORDER BY n.ts), 1e12),
+             n.est_start + coalesce(n.duration, 600) + 10) AS end_ts
+  FROM neighbors n
+  WHERE NOT (n.next_est IS NOT NULL AND abs(n.next_est - n.est_start) < 3 AND n.next_track <> n.track)
+    AND NOT (n.prev_est IS NOT NULL AND abs(n.prev_est - n.est_start) < 3 AND n.prev_track = n.track)),
 dec AS (
   SELECT s.id AS pid, r.lifecycle, r.sample_rate_hz, r.bit_depth, r.audio_format, r.ts AS report_ts,
-         r.start_ts, abs(r.start_ts - s.est_start) AS dist
+         r.start_ts, abs(r.ts - s.est_start) AS dist
   FROM starts s JOIN lifecycle_events r
-    ON r.kind = 'report' AND r.start_ts BETWEEN s.est_start - 30 AND s.est_start + 30),
+    ON r.kind = 'report' AND r.ts BETWEEN s.est_start - 3 AND s.est_start + 8),
 dec_rank AS (
   SELECT d.*, row_number() OVER (PARTITION BY pid ORDER BY dist, report_ts DESC) AS rn,
          min(dist) OVER (PARTITION BY pid) AS mind FROM dec d),
@@ -181,8 +210,11 @@ summary AS (
   FROM near GROUP BY pid),
 joined AS (
   SELECT s.*,
-         (SELECT r.id FROM ratecue_status r WHERE r.ts <= s.end_ts - 1 AND r.ts >= s.ts - 3600
-           ORDER BY r.ts DESC LIMIT 1) AS rc_id,
+         (SELECT r.id FROM ratecue_status r
+           WHERE r.ts BETWEEN s.est_start - 1 AND s.end_ts + 10
+             AND coalesce(r.snapshot_ts, r.ts) >= s.est_start - 1
+             AND coalesce(r.snapshot_ts, r.ts) < s.end_ts - 1
+           ORDER BY coalesce(r.snapshot_ts, r.ts) DESC, r.id DESC LIMIT 1) AS rc_id,
          (SELECT d.id FROM device_state d
            WHERE d.ts BETWEEN s.ts - 30 AND s.ts + 5
            ORDER BY d.ts DESC LIMIT 1) AS dev_id
@@ -214,12 +246,15 @@ SELECT j.id AS playback_id,
        rc.posterior24 AS ratecue_posterior24,
        rc.log_evidence_status AS ratecue_log_status,
        rc.depth_detection_ms AS ratecue_depth_ms,
-       CASE WHEN dr.bit_depth IS NULL THEN 'no_decoder'
+       CASE WHEN dr.pid IS NULL THEN 'no_decoder'
             WHEN rc.id IS NULL OR rc.publication_status = 'stale' THEN 'no_ratecue'
+            -- A lossy rendition has no source depth: showing one is a mismatch, showing none is right.
+            WHEN dr.bit_depth IS NULL THEN CASE WHEN rc.display_depth IS NULL THEN 'match' ELSE 'MISMATCH' END
             WHEN rc.display_depth IS NULL THEN 'ratecue_unknown'
             WHEN rc.display_depth = dr.bit_depth THEN 'match' ELSE 'MISMATCH' END AS ratecue_vs_decoder,
-       CASE WHEN dr.bit_depth IS NULL THEN 'no_decoder'
+       CASE WHEN dr.pid IS NULL THEN 'no_decoder'
             WHEN l.pid IS NULL THEN 'ls_none'
+            WHEN dr.bit_depth IS NULL THEN CASE WHEN l.bit_depth IS NULL THEN 'match' ELSE 'MISMATCH' END
             WHEN l.bit_depth IS NULL THEN 'ls_no_depth'
             WHEN l.bit_depth = dr.bit_depth THEN 'match' ELSE 'MISMATCH' END AS ls_vs_decoder,
        dv.sample_rate_hz AS device_sample_rate_hz,
@@ -264,6 +299,46 @@ SELECT date(p.predicted_at, 'unixepoch', 'localtime') AS metric_date,
 FROM prediction_events p
 LEFT JOIN track_formats tf ON tf.playback_id = p.resolved_playback_id
 GROUP BY metric_date, p.horizon;
+
+-- Music's own advance notice of a queue item's format, scored against that item's first decoder report.
+-- One prediction per lifecycle and stage (the first). lead_s is how long before the report it was logged:
+-- a 'prebuffered' lead under a second is a skip, where the notice and the report arrive together.
+-- No track identity is involved; a hit is historical evidence, never permission to change audio hardware.
+DROP VIEW IF EXISTS queue_prediction_metrics;
+CREATE VIEW queue_prediction_metrics AS
+WITH first_report AS (
+  SELECT lifecycle, min(ts) AS ts FROM lifecycle_events WHERE kind = 'report' GROUP BY lifecycle),
+actual AS (
+  SELECT f.lifecycle, f.ts, max(e.sample_rate_hz) AS sample_rate_hz, max(e.bit_depth) AS bit_depth
+  FROM first_report f JOIN lifecycle_events e
+    ON e.kind = 'report' AND e.lifecycle = f.lifecycle AND e.ts = f.ts
+  GROUP BY f.lifecycle, f.ts),
+first_prediction AS (
+  SELECT lifecycle, stage, min(ts) AS ts FROM queue_predictions GROUP BY lifecycle, stage),
+scored AS (
+  SELECT q.ts, q.stage, q.sample_rate_hz, q.bit_depth, a.ts AS report_ts,
+         a.sample_rate_hz AS actual_rate_hz, a.bit_depth AS actual_bit_depth
+  FROM first_prediction f
+  JOIN queue_predictions q ON q.lifecycle = f.lifecycle AND q.stage = f.stage AND q.ts = f.ts
+  LEFT JOIN actual a ON a.lifecycle = q.lifecycle AND a.ts >= q.ts AND a.ts - q.ts <= 3600)
+SELECT date(ts, 'unixepoch', 'localtime') AS metric_date,
+       stage,
+       count(*) AS prediction_count,
+       sum(CASE WHEN report_ts IS NULL THEN 1 ELSE 0 END) AS unresolved_count,
+       sum(CASE WHEN report_ts IS NOT NULL AND abs(actual_rate_hz - sample_rate_hz) < 0.5
+                     AND actual_bit_depth IS bit_depth THEN 1 ELSE 0 END) AS format_hits,
+       sum(CASE WHEN report_ts IS NOT NULL AND NOT (abs(actual_rate_hz - sample_rate_hz) < 0.5
+                     AND actual_bit_depth IS bit_depth) THEN 1 ELSE 0 END) AS format_misses,
+       sum(CASE WHEN report_ts IS NOT NULL AND abs(actual_rate_hz - sample_rate_hz) >= 0.5
+                THEN 1 ELSE 0 END) AS rate_misses,
+       sum(CASE WHEN report_ts IS NOT NULL AND actual_bit_depth IS NOT bit_depth
+                THEN 1 ELSE 0 END) AS depth_misses,
+       sum(CASE WHEN report_ts IS NOT NULL AND actual_bit_depth IS NULL THEN 1 ELSE 0 END) AS played_lossy,
+       sum(CASE WHEN report_ts - ts < 1 THEN 1 ELSE 0 END) AS lead_under_1s,
+       round(avg(CASE WHEN report_ts - ts >= 1 THEN report_ts - ts END), 3) AS mean_lead_s,
+       round(min(CASE WHEN report_ts - ts >= 1 THEN report_ts - ts END), 3) AS min_lead_s
+FROM scored
+GROUP BY metric_date, stage;
 """
 
 # Columns added after the first release; ALTER is skipped when they already exist.
@@ -340,7 +415,9 @@ class FormatParser:
     ALAC_BD = re.compile(r"from\s+(\d+)-bit source")
     AQ_SR = re.compile(r"sampleRate:\s*([\d.]+)")
     LIFECYCLE = re.compile(r"<([^<>]*\|I/[A-Z0-9.]+)>")
-    REPORT = re.compile(r"\[SampleRate ([0-9]{5,6})\] \[BitDepth (8|16|20|24|32)\]")
+    REPORT = re.compile(r"\[SampleRate ([0-9]{4,6})\] \[BitDepth ([0-9]{1,2})\]")
+    LOSSLESS_DEPTHS = (16, 20, 24, 32)
+    LOSSLESS_VARIANT = re.compile(r"AudioGroup audio-alac-stereo-([0-9]{5,6})-(16|20|24|32)\]")
     REPORT_FORMAT = re.compile(r"\[AudioFormat (\w+)")
     REPORT_RENDITION = re.compile(r"\[Rendition ([^\]]+)\]")
     AUDIO_GROUP = re.compile(r"AudioGroup audio-([a-z0-9]+)-([a-z0-9]+)-([0-9]{5,6})(?:-(8|16|20|24|32)(?![0-9]))?")
@@ -360,6 +437,9 @@ class FormatParser:
                     del self.starts[key]
             kind = "render" if "ordered rendering" in message else "start"
             rows.append(("lifecycle_events", dict(lifecycle=lifecycle, kind=kind, raw_message=message[:1000])))
+        prediction = self.queue_prediction(message, lifecycle)
+        if prediction:
+            rows.append(("queue_predictions", prediction))
         report = self.REPORT.search(message) if "fpfs_ReportAudioPlaybackThroughFigLog" in message else None
         if report and lifecycle:
             start = self.starts.get(lifecycle)
@@ -367,7 +447,9 @@ class FormatParser:
                 start = None
             fmt = self.REPORT_FORMAT.search(message)
             rendition = self.REPORT_RENDITION.search(message)
+            # Music reports a zero depth for a lossy rendition: the rate stands, there is no source depth.
             rate, depth = float(report.group(1)), int(report.group(2))
+            depth = depth if depth in self.LOSSLESS_DEPTHS else None
             rows.append(("lifecycle_events", dict(
                 lifecycle=lifecycle, kind="report", start_ts=start, sample_rate_hz=rate, bit_depth=depth,
                 audio_format=fmt.group(1) if fmt else None, rendition=rendition.group(1) if rendition else None,
@@ -382,6 +464,23 @@ class FormatParser:
                 bit_depth=int(group.group(4)) if group.group(4) else None,
                 codec_hint=f"{group.group(1)}-{group.group(2)}", raw_message=message[:2000])))
         return rows
+
+    @classmethod
+    def queue_prediction(cls, message, lifecycle):
+        """The lossless variant Music logged for a queue item before it played, if this line carries one."""
+        if not lifecycle:
+            return None
+        if "fpfsi_logHighestEligibleAlternate" in message:
+            stage = "queued"
+        elif "fpfs_StartTrackPlaying" in message and "playback switches" in message:
+            stage = "prebuffered"
+        else:
+            return None
+        variant = cls.LOSSLESS_VARIANT.search(message)
+        if not variant:
+            return None
+        return dict(lifecycle=lifecycle, stage=stage,
+                    sample_rate_hz=float(variant.group(1)), bit_depth=int(variant.group(2)))
 
     def feed(self, ts, message):
         rows = self._lifecycle(ts, message)
@@ -597,13 +696,15 @@ class PredictionModel:
 
 
 def parse_menu_title(title):
-    """RateCue's menu title, e.g. '≈96k / 24', '44.1k / 16', '≈96k / —', '⚠ — / —', 'RateCue'."""
+    """RateCue's menu title: '96 kHz / 24-bit', '≈44.1 kHz / —', '44.1 kHz / lossy', '⚠ — / —', 'RateCue'.
+
+    Before RateCue 0.2 it read '≈96k / 24'. Both are understood, for snapshots without explicit fields."""
     rate = depth = None
     if title:
-        m = re.search(r"([\d.]+)k\b", title)
+        m = re.search(r"([\d.]+)\s?k(?:Hz)?\b", title)
         if m:
             rate = float(m.group(1)) * 1000.0
-        m = re.search(r"/\s*(\d{1,2})\b", title)
+        m = re.search(r"/\s*(\d{1,2})(?:-bit)?\b", title)
         if m:
             depth = int(m.group(1))
     return rate, depth
@@ -618,6 +719,12 @@ def parse_iso(text):
 
 def ratecue_row(snapshot):
     rate, depth = parse_menu_title(snapshot.get("menuTitle"))
+    if snapshot.get("certaintyLevel") is not None:
+        # RateCue 0.2 states the displayed format as numbers; a lossy or unknown depth is null.
+        shown = snapshot.get("displayRateHz")
+        rate = float(shown) if isinstance(shown, (int, float)) else None
+        shown = snapshot.get("displayBitDepth")
+        depth = int(shown) if isinstance(shown, (int, float)) else None
     return dict(
         snapshot_ts=parse_iso(snapshot.get("snapshotAt")), pid=snapshot.get("processIdentifier"),
         menu_title=snapshot.get("menuTitle"), display_rate_hz=rate, display_depth=depth,
@@ -649,10 +756,67 @@ def is_track_start(state, name, key, position, last_key, last_position, last_sta
     )
 
 
+class RestartDebounce:
+    """Music can show the previous track with the next track's position for a moment at a boundary.
+
+    A restart of the same track is therefore recorded only once a second poll still shows that track, with
+    the time and fields of the first poll, so its estimated start is unchanged. A different track is
+    recorded at once."""
+
+    def __init__(self):
+        self.pending = None
+
+    @property
+    def holding(self):
+        return self.pending is not None
+
+    def observe(self, started, same_track, now, fields):
+        """Returns (ts, fields) for a track start to record now, else None."""
+        if not started:
+            self.pending = None
+            return None
+        if not same_track:
+            self.pending = None
+            return now, fields
+        if self.pending is None:
+            self.pending = (now, fields)
+            return None
+        first, self.pending = self.pending, None
+        return first
+
+
+def backfill_queue_predictions(store):
+    """Scores Music's advance notices already kept in raw_log, once, for a database that predates the table."""
+    with store.lock:
+        if store.conn.execute("SELECT 1 FROM queue_predictions LIMIT 1").fetchone():
+            return 0
+        rows = store.conn.execute(
+            "SELECT ts, message FROM raw_log WHERE message LIKE '%fpfs_StartTrackPlaying%' "
+            "OR message LIKE '%fpfsi_logHighestEligibleAlternate%' ORDER BY ts").fetchall()
+        added = 0
+        for ts, message in rows:
+            lifecycle = FormatParser.LIFECYCLE.search(message or "")
+            prediction = FormatParser.queue_prediction(message or "", lifecycle.group(1) if lifecycle else None)
+            if prediction:
+                store.conn.execute(
+                    "INSERT INTO queue_predictions(ts, lifecycle, stage, sample_rate_hz, bit_depth) VALUES(?,?,?,?,?)",
+                    (ts, prediction["lifecycle"], prediction["stage"], prediction["sample_rate_hz"],
+                     prediction["bit_depth"]))
+                added += 1
+        store.conn.commit()
+        return added
+
+
 class Collector:
     def __init__(self, store):
         self.store = store
         self.prediction = PredictionModel(store)
+        try:
+            added = backfill_queue_predictions(store)
+            if added:
+                store.health("prediction", f"scored {added} queue notices already in raw_log")
+        except sqlite3.Error as e:
+            store.health("prediction", e)
         self.stop = threading.Event()
         self.procs = []
 
@@ -718,6 +882,7 @@ class Collector:
 
     def nowplaying_loop(self):
         last_key, last_position, last_state, last_beat, last_error = None, None, None, 0.0, None
+        restart = RestartDebounce()
         while not self.stop.is_set():
             try:
                 info = self.now_playing()
@@ -728,17 +893,24 @@ class Collector:
                 fields = {k: info.get(k) for k in ("name", "artist", "album", "persistent_id", "duration",
                                                    "position", "track_class")}
                 position = info.get("position")
-                if is_track_start(
+                started = is_track_start(
                     state, info.get("name"), key, position, last_key, last_position, last_state
-                ):
+                )
+                record = restart.observe(started, key == last_key, now, fields)
+                if record:
+                    start_ts, start_fields = record
                     playback_id = self.store.insert(
-                        "playback_events", ts=now, kind="track_start", state=state, **fields
+                        "playback_events", ts=start_ts, kind="track_start", state=state, **start_fields
                     )
                     last_key, last_beat = key, now
                     try:
-                        self.prediction.observe_start(playback_id, info.get("persistent_id"), now)
+                        self.prediction.observe_start(playback_id, start_fields.get("persistent_id"), start_ts)
                     except Exception as prediction_error:
                         self.store.health("prediction", prediction_error)
+                elif restart.holding:
+                    # Keep the earlier position so the next poll can still tell a restart from a track change.
+                    self.stop.wait(NOWPLAYING_INTERVAL)
+                    continue
                 elif state != last_state:
                     self.store.insert("playback_events", ts=now, kind="state", state=state, **fields)
                     if state in ("stopped", "not_running"):

@@ -1,0 +1,54 @@
+StreamWatch
+Copyright (C) 2026 the StreamWatch contributors
+
+StreamWatch is free software: you can redistribute it and/or modify it under
+the terms of the GNU General Public License, version 3 only (GPL-3.0-only), as
+published by the Free Software Foundation. It is distributed in the hope that
+it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty
+of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See LICENSE for the
+complete license text.
+
+Source:  https://github.com/troylefevre65/StreamWatch
+
+Related work and attribution
+
+RateCue is the macOS menu bar app that StreamWatch observes and researches.
+The collector's decoder-lifecycle patterns follow RateCue's parser.
+
+Project:  https://github.com/troylefevre65/RateCue
+License:  GPL-3.0-only
+
+LosslessSwitcher, by Vincent Neo and the LosslessSwitcher contributors,
+established the method of reading Apple Music's format from the macOS unified
+log. The collector's audioCapabilities, ALAC decoder and AudioQueue patterns
+follow the ones LosslessSwitcher uses (Quality/CMPlayerStuff.swift), so that
+StreamWatch can compare that method with RateCue's on the same playback.
+
+Project:      https://github.com/vincentneo/LosslessSwitcher
+License:      GPL-3.0 (https://github.com/vincentneo/LosslessSwitcher/blob/main/LICENSE)
+Contributors: https://github.com/vincentneo/LosslessSwitcher/graphs/contributors
+
+StreamWatch is a separate project, not a fork or an official release of
+either. It does not include LosslessSwitcher source files, binaries, or
+artwork, and the credit does not attribute StreamWatch's implementation to
+Vincent Neo or the LosslessSwitcher contributors.
+
+Third-party components
+
+StreamWatch bundles no third-party code. The agent installs these Python
+packages, each under its own license, from llm-box/requirements.txt:
+
+  openai        Apache-2.0   https://github.com/openai/openai-python
+  ddgs          MIT          https://github.com/deedy5/ddgs
+  trafilatura   Apache-2.0   https://github.com/adbar/trafilatura
+
+The collector and the read-only gate use only the Python standard library.
+A model server and its model weights are chosen and installed by the operator
+and are not part of StreamWatch.
+
+Trademarks
+
+Apple, Apple Music and macOS are trademarks of Apple Inc. GitHub and
+DuckDuckGo are trademarks of their owners. StreamWatch is not affiliated with,
+sponsored by, or endorsed by any of them, or by the LosslessSwitcher project.
+Product names are used only to describe compatibility.

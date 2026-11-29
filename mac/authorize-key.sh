@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-only
 # Install an LLM-box public key behind StreamWatch's forced read-only command.
 set -euo pipefail
 

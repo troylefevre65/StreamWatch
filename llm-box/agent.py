@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only
 """StreamWatch research agent (runs on the LLM box). Mission: improve RateCue's sample-rate/bit-depth detection.
 
 Each cycle it:
@@ -103,11 +104,14 @@ PLAYBACK_SCHEMA = """Playback database on the Mac (query with query_playback_db,
   stream_sample_rate_hz, stream_bit_depth (decoder report, else best other log source),
   format_sources, codec_hints,
   decoder_rate_hz, decoder_bit_depth, decoder_audio_format, decoder_lifecycle, decoder_start_offset_s,
-  decoder_report_delay_s, decoder_competing (lifecycles starting within 3 s of the nearest), decoder_competing_depths
-      -- RateCue's method: fpfs report of the lifecycle that started nearest est_start (+/-30 s)
+  decoder_report_delay_s, decoder_competing (lifecycles starting within 3 s of the selected one), decoder_competing_depths
+      -- RateCue's method: the fpfs report logged nearest est_start (3 s before to 8 s after). Music logs it at the
+      -- audible boundary; the lifecycle can start buffering much earlier (decoder_start_offset_s, often -10 to -25).
+      -- decoder_rate_hz set with decoder_bit_depth NULL = Music reported a lossy rendition (no source depth).
   ls_rate_hz, ls_bit_depth, ls_codec_hint      -- LosslessSwitcher's method: nearest 'audioCapabilities' line (+/-20 s)
   ratecue_title, ratecue_rate_hz, ratecue_depth, ratecue_publication, ratecue_posterior24, ratecue_log_status,
-  ratecue_depth_ms                              -- what the RateCue menu app displayed at the end of the track
+  ratecue_depth_ms                              -- the last RateCue snapshot taken while this track was current
+                                                -- (between its est_start and the next track's est_start)
   ratecue_vs_decoder ('match'|'MISMATCH'|'ratecue_unknown'|'no_ratecue'|'no_decoder'),
   ls_vs_decoder ('match'|'MISMATCH'|'ls_no_depth'|'ls_none'|'no_decoder'),
   device_sample_rate_hz, device_transport, device_sample_age_s
@@ -125,6 +129,13 @@ PLAYBACK_SCHEMA = """Playback database on the Mac (query with query_playback_db,
   sequence_hits, sequence_misses, rate_hits, rate_misses, depth_hits, depth_misses,
   mean_sequence_confidence, mean_observed_after_s. No track ID, exact time or per-play row is exposed.
   Predictions are best-effort queue-sequence measurements; they never authorize a RateCue or device action.
+- queue_prediction_metrics (VIEW, aggregate only): metric_date, stage ('queued' = highest eligible lossless variant,
+  logged when Music queues an item | 'prebuffered' = the variant Music chose, logged when it starts buffering the
+  item), prediction_count, unresolved_count (item never reported), format_hits, format_misses, rate_misses,
+  depth_misses, played_lossy, lead_under_1s (skips: notice and report arrive together), mean_lead_s, min_lead_s.
+  Music's own advance notice of a queue item's format, scored against that item's first decoder report.
+- queue_predictions: id, ts, lifecycle, stage, sample_rate_hz, bit_depth  (the notices themselves; join
+  lifecycle_events on lifecycle for the reports)
 - raw_log: id, ts, subsystem, category, message  (audio-related unified-log lines from the Music process, 30-day retention)
 - collector_health: ts, component, message
 
