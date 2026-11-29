@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only
 """Verify an OpenAI-compatible endpoint can run a StreamWatch tool cycle."""
 import argparse
 import json

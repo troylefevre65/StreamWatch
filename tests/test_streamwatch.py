@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-only
 import importlib.util
 import json
 import pathlib
@@ -200,6 +201,254 @@ class CollectorTests(unittest.TestCase):
             stale = dict(zip([column[0] for column in cursor.description], cursor.fetchone()))
             self.assertIsNone(stale["device_sample_rate_hz"])
             store.conn.close()
+
+
+class RateCueSnapshotTests(unittest.TestCase):
+    def test_menu_title_is_read_in_both_formats(self):
+        self.assertEqual(collector.parse_menu_title("96 kHz / 24-bit"), (96000.0, 24))
+        self.assertEqual(collector.parse_menu_title("≈44.1 kHz / —"), (44100.0, None))
+        self.assertEqual(collector.parse_menu_title("44.1 kHz / lossy"), (44100.0, None))
+        self.assertEqual(collector.parse_menu_title("⚠ 176.4 kHz / 24-bit"), (176400.0, 24))
+        self.assertEqual(collector.parse_menu_title("⚠ — / —"), (None, None))
+        self.assertEqual(collector.parse_menu_title("RateCue"), (None, None))
+        # Before RateCue 0.2.
+        self.assertEqual(collector.parse_menu_title("≈96k / 24"), (96000.0, 24))
+        self.assertEqual(collector.parse_menu_title("44.1k / 16"), (44100.0, 16))
+        self.assertEqual(collector.parse_menu_title("≈96k / —"), (96000.0, None))
+
+    def test_explicit_display_fields_win_over_the_title(self):
+        row = collector.ratecue_row({
+            "menuTitle": "24-bit", "certainty": "Confirmed by Music's decoder", "certaintyLevel": "decoderConfirmed",
+            "displayRateHz": 96000, "displayBitDepth": 24, "displayLossy": False, "publicationStatus": "published",
+        })
+        self.assertEqual((row["display_rate_hz"], row["display_depth"]), (96000.0, 24))
+        self.assertEqual(row["certainty"], "Confirmed by Music's decoder")
+        lossy = collector.ratecue_row({
+            "menuTitle": "44.1 kHz / lossy", "certaintyLevel": "decoderConfirmed",
+            "displayRateHz": 44100, "displayBitDepth": None, "displayLossy": True,
+        })
+        self.assertEqual((lossy["display_rate_hz"], lossy["display_depth"]), (44100.0, None))
+        # A snapshot from an earlier RateCue has only the title.
+        old = collector.ratecue_row({"menuTitle": "≈44.1k / 16", "publicationStatus": "published"})
+        self.assertEqual((old["display_rate_hz"], old["display_depth"]), (44100.0, 16))
+
+
+class TrackBoundaryTests(unittest.TestCase):
+    """track_formats credits each RateCue snapshot and decoder report to the track that was playing."""
+
+    @staticmethod
+    def start(store, ts, position, duration, track="track"):
+        return store.insert(
+            "playback_events", ts=ts, kind="track_start", state="playing", name=track, artist="a", album="b",
+            persistent_id=track, duration=duration, position=position, track_class="track",
+        )
+
+    @staticmethod
+    def report(store, ts, lifecycle, depth, start_ts=None, rate=44100.0):
+        store.insert(
+            "lifecycle_events", ts=ts, lifecycle=lifecycle, kind="report", start_ts=start_ts,
+            sample_rate_hz=rate, bit_depth=depth, audio_format="qlac", rendition="Lossless", raw_message="report",
+        )
+
+    @staticmethod
+    def snapshot(store, ts, depth, status="published"):
+        store.insert(
+            "ratecue_status", ts=ts + 0.6, snapshot_ts=float(int(ts)), menu_title="title",
+            display_rate_hz=44100.0, display_depth=depth, publication_status=status,
+        )
+
+    @staticmethod
+    def rows(store):
+        cursor = store.conn.execute("SELECT * FROM track_formats ORDER BY started")
+        names = [column[0] for column in cursor.description]
+        return [dict(zip(names, row)) for row in cursor.fetchall()]
+
+    def test_next_tracks_first_snapshot_is_not_credited_to_the_previous_track(self):
+        with tempfile.TemporaryDirectory() as temp:
+            store = collector.Store(str(pathlib.Path(temp) / "streamwatch.db"))
+            # The collector polls every 2 s, so it sees each track 2.6 s after it began.
+            first = self.start(store, 1002.6, 2.6, 240.0, "first")
+            second = self.start(store, 1242.6, 2.6, 200.0, "second")
+            self.report(store, 999.97, "A|I/AAA.01", 16, start_ts=980.0)
+            self.report(store, 1239.97, "B|I/BBB.01", 24, start_ts=1221.0)
+            # RateCue: unknown for a second, then the depth, for each track.
+            self.snapshot(store, 1000.3, None, "priorOnly")
+            self.snapshot(store, 1001.2, 16)
+            self.snapshot(store, 1240.3, None, "priorOnly")
+            self.snapshot(store, 1241.2, 24)
+            rows = {row["playback_id"]: row for row in self.rows(store)}
+            # The second track's first, still-unknown snapshot was taken before the collector saw that track.
+            self.assertEqual(rows[first]["ratecue_depth"], 16)
+            self.assertEqual(rows[first]["ratecue_vs_decoder"], "match")
+            self.assertEqual(rows[second]["ratecue_depth"], 24)
+            self.assertEqual(rows[second]["ratecue_vs_decoder"], "match")
+            # The decoder report is found by its own time, however early the lifecycle began buffering.
+            self.assertEqual(rows[first]["decoder_start_offset_s"], -20.0)
+            self.assertEqual(rows[first]["decoder_report_delay_s"], -0.03)
+            store.conn.close()
+
+    def test_depth_lost_mid_track_is_what_ratecue_displayed_at_the_end(self):
+        with tempfile.TemporaryDirectory() as temp:
+            store = collector.Store(str(pathlib.Path(temp) / "streamwatch.db"))
+            first = self.start(store, 1000.5, 0.5, 240.0, "first")
+            self.start(store, 1240.5, 0.5, 200.0, "second")
+            self.report(store, 1000.0, "A|I/AAA.01", 16)
+            self.snapshot(store, 1001.2, 16)
+            self.snapshot(store, 1100.0, None, "priorOnly")
+            row = next(row for row in self.rows(store) if row["playback_id"] == first)
+            self.assertEqual(row["ratecue_vs_decoder"], "ratecue_unknown")
+            store.conn.close()
+
+    def test_report_without_a_recorded_start_and_lossy_reports_are_scored(self):
+        with tempfile.TemporaryDirectory() as temp:
+            store = collector.Store(str(pathlib.Path(temp) / "streamwatch.db"))
+            lossless = self.start(store, 1000.5, 0.5, 240.0, "lossless")
+            lossy_shown = self.start(store, 1240.5, 0.5, 200.0, "lossy shown as 16")
+            lossy_blank = self.start(store, 1440.5, 0.5, 210.0, "lossy shown blank")
+            silent = self.start(store, 1650.5, 0.5, 180.0, "no report")
+            self.report(store, 1000.0, "A|I/AAA.01", 24)          # the poll missed its start line
+            self.report(store, 1240.0, "B|I/BBB.01", None)        # Music reported a zero depth
+            self.report(store, 1440.0, "C|I/CCC.01", None)
+            self.snapshot(store, 1001.0, 24)
+            self.snapshot(store, 1241.0, 16)
+            self.snapshot(store, 1441.0, None, "priorOnly")
+            self.snapshot(store, 1651.0, 16)
+            rows = {row["playback_id"]: row for row in self.rows(store)}
+            self.assertEqual(rows[lossless]["ratecue_vs_decoder"], "match")
+            self.assertEqual(rows[lossless]["decoder_bit_depth"], 24)
+            # A lossy rendition has no source depth: displaying one is wrong, displaying none is right.
+            self.assertEqual(rows[lossy_shown]["decoder_rate_hz"], 44100.0)
+            self.assertIsNone(rows[lossy_shown]["decoder_bit_depth"])
+            self.assertEqual(rows[lossy_shown]["ratecue_vs_decoder"], "MISMATCH")
+            self.assertEqual(rows[lossy_blank]["ratecue_vs_decoder"], "match")
+            self.assertEqual(rows[silent]["ratecue_vs_decoder"], "no_decoder")
+            store.conn.close()
+
+    def test_previous_track_shown_with_the_new_position_is_not_a_play_of_its_own(self):
+        with tempfile.TemporaryDirectory() as temp:
+            store = collector.Store(str(pathlib.Path(temp) / "streamwatch.db"))
+            first = self.start(store, 1000.5, 0.5, 278.0, "first")
+            # At the boundary Music showed the first track with the second track's position...
+            ghost = self.start(store, 1279.2, 0.7, 278.0, "first")
+            second = self.start(store, 1283.0, 4.5, 240.0, "second")
+            # ...and after a collector restart the same play was recorded again.
+            again = self.start(store, 1340.0, 61.5, 240.0, "second")
+            third = self.start(store, 1520.5, 2.0, 200.0, "third")
+            ids = [row["playback_id"] for row in self.rows(store)]
+            self.assertEqual(ids, [first, second, third])
+            self.assertNotIn(ghost, ids)
+            self.assertNotIn(again, ids)
+            store.conn.close()
+
+    def test_same_track_restart_is_recorded_only_once_a_second_poll_confirms_it(self):
+        fields = {"persistent_id": "first", "position": 0.7}
+        later = {"persistent_id": "first", "position": 2.7}
+        other = {"persistent_id": "second", "position": 2.9}
+        # Music moved on to another track: only that track is recorded.
+        debounce = collector.RestartDebounce()
+        self.assertIsNone(debounce.observe(True, True, 100.0, fields))
+        self.assertTrue(debounce.holding)
+        self.assertEqual(debounce.observe(True, False, 102.0, other), (102.0, other))
+        self.assertFalse(debounce.holding)
+        # The track really restarted: it is recorded with the time and position of the first poll.
+        debounce = collector.RestartDebounce()
+        self.assertIsNone(debounce.observe(True, True, 100.0, fields))
+        self.assertEqual(debounce.observe(True, True, 102.0, later), (100.0, fields))
+        self.assertFalse(debounce.holding)
+        # A different track is never held back, and a poll without a start clears a pending restart.
+        self.assertEqual(debounce.observe(True, False, 200.0, other), (200.0, other))
+        self.assertIsNone(debounce.observe(True, True, 300.0, fields))
+        self.assertIsNone(debounce.observe(False, True, 302.0, later))
+        self.assertFalse(debounce.holding)
+
+
+class QueuePredictionTests(unittest.TestCase):
+    """Music's own advance notice of a queue item's format, scored against the item's first report."""
+
+    QUEUED = ("<<<< FigStreamPlayer >>>> fpfsi_logHighestEligibleAlternate: [QE Critical][0x7ba4dfe400|P/ZA]: "
+              "<0x7bb5e55c00|I/DSN.01>: Highest peak bitrate Alternate\n<FigAlternate( 1):[0x7bb66e2f80] "
+              "[Peak/Avg 1014500/915939] [AudioOnly] [AudioGroup audio-alac-stereo-192000-24] [alac] "
+              "[StableID 1qog90n7l]>")
+    START = ("<<<< FigStreamPlayer >>>> fpfs_StartTrackPlaying: [QE Critical][0x7ba4dfe400|P/ZA]: "
+             "<0x7bb5e55c00|I/DSN.01>: (2171): playback switches; startTime nan desiredRate is 1.000000 "
+             "rate 0.000000 at currentTime 0.000000 track 1 first image 0 Variant [<FigAlternate( 1):"
+             "[0x7bb649d680] [Peak/Avg 1140470/1001241] [AudioOnly] [AudioGroup audio-alac-stereo-48000-24] "
+             "[alac] [StableID n01zzn8g8]>]")
+    REPORT = ("<<<< FigStreamPlayer >>>> fpfs_ReportAudioPlaybackThroughFigLog: [QE Critical]"
+              "[0x7ba4dfe400|P/ZA]: <0x7bb5e55c00|I/DSN.01>: [AudioFormat qlac is  decodable] [AudioChannels 2] "
+              "[Rendition Lossless] [SampleRate 48000] [BitDepth 24] [Immersive rendering no]")
+
+    def predictions(self, parser, ts, message):
+        return [row for table, row in parser.feed(ts, message) if table == "queue_predictions"]
+
+    def test_parser_records_the_queued_and_the_chosen_variant(self):
+        parser = collector.FormatParser()
+        self.assertEqual(self.predictions(parser, 10.0, self.QUEUED), [dict(
+            lifecycle="0x7bb5e55c00|I/DSN.01", stage="queued", sample_rate_hz=192000.0, bit_depth=24)])
+        self.assertEqual(self.predictions(parser, 200.0, self.START), [dict(
+            lifecycle="0x7bb5e55c00|I/DSN.01", stage="prebuffered", sample_rate_hz=48000.0, bit_depth=24)])
+        self.assertEqual(self.predictions(parser, 218.0, self.REPORT), [])
+        # A lossy variant, a video item and the variant-less second start line predict nothing.
+        self.assertEqual(self.predictions(parser, 1.0, self.START.replace(
+            "audio-alac-stereo-48000-24] [alac]", "audio-stereo-256] [mp4a.40.2]")), [])
+        self.assertEqual(self.predictions(parser, 1.0, self.START.split(" Variant ")[0]), [])
+        self.assertEqual(self.predictions(
+            parser, 1.0, "fpfs_StartTrackPlaying: <0x7bb5e55c00|I/DSN.01> ordered rendering for track 1"), [])
+
+    def test_parser_keeps_a_lossy_report_as_a_rate_without_a_depth(self):
+        parser = collector.FormatParser()
+        rows = parser.feed(5.0, self.REPORT.replace("[BitDepth 24]", "[BitDepth 0]"))
+        report = next(row for table, row in rows if table == "lifecycle_events")
+        self.assertEqual(report["sample_rate_hz"], 48000.0)
+        self.assertIsNone(report["bit_depth"])
+
+    def test_metrics_score_each_stage_against_the_first_report(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = str(pathlib.Path(temp) / "streamwatch.db")
+            store = collector.Store(path)
+            parser = collector.FormatParser()
+            # The item was queued as 192 kHz, buffered as 48 kHz and played at 48 kHz.
+            lines = [(1000.0, self.QUEUED), (1200.0, self.START), (1218.5, self.REPORT)]
+            # A skipped-to item: the notice and the report arrive together.
+            skipped = "<0x7bb7289c00|I/AFT.01>"
+            lines += [
+                (1300.00, self.START.replace("<0x7bb5e55c00|I/DSN.01>", skipped)),
+                (1300.04, self.REPORT.replace("<0x7bb5e55c00|I/DSN.01>", skipped)),
+                # An item that was buffered but never played.
+                (1400.0, self.START.replace("<0x7bb5e55c00|I/DSN.01>", "<0x7bb9f48e00|I/SPD.01>")),
+            ]
+            for ts, message in lines:
+                for table, row in parser.feed(ts, message):
+                    store.insert(table, ts=ts, **row)
+                store.insert("raw_log", ts=ts, subsystem="com.apple.coremedia", category="player", message=message)
+            cursor = store.conn.execute("SELECT * FROM queue_prediction_metrics ORDER BY stage")
+            names = [column[0] for column in cursor.description]
+            metrics = {row[1]: dict(zip(names, row)) for row in cursor.fetchall()}
+            self.assertEqual(metrics["queued"]["prediction_count"], 1)
+            self.assertEqual(metrics["queued"]["format_misses"], 1)
+            self.assertEqual(metrics["queued"]["rate_misses"], 1)
+            self.assertEqual(metrics["prebuffered"]["prediction_count"], 3)
+            self.assertEqual(metrics["prebuffered"]["format_hits"], 2)
+            self.assertEqual(metrics["prebuffered"]["format_misses"], 0)
+            self.assertEqual(metrics["prebuffered"]["unresolved_count"], 1)
+            self.assertEqual(metrics["prebuffered"]["lead_under_1s"], 1)
+            self.assertEqual(metrics["prebuffered"]["mean_lead_s"], 18.5)
+
+            # A database that predates the table is scored once from the lines it already kept.
+            store.conn.execute("DELETE FROM queue_predictions")
+            store.conn.commit()
+            self.assertEqual(collector.backfill_queue_predictions(store), 4)
+            self.assertEqual(collector.backfill_queue_predictions(store), 0)
+            self.assertEqual(store.conn.execute(
+                "SELECT format_hits FROM queue_prediction_metrics WHERE stage='prebuffered'").fetchone()[0], 2)
+            store.conn.close()
+
+            # The aggregate and the notices are readable through the SQL gate; they hold no track identity.
+            with mock.patch.object(gate, "DB_PATH", path):
+                result = gate.run_sql("SELECT stage, format_hits FROM queue_prediction_metrics ORDER BY stage")
+                self.assertTrue(result["ok"], result.get("error"))
+                self.assertEqual([list(row) for row in result["rows"]], [["prebuffered", 2], ["queued", 0]])
+                self.assertTrue(gate.run_sql("SELECT lifecycle, stage FROM queue_predictions LIMIT 1")["ok"])
 
 
 class GateTests(unittest.TestCase):

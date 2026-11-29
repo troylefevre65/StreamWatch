@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-only
 # Provisions the dedicated Linux model host for StreamWatch.
 # Run from the llm-box folder: sudo MAC_SSH=<mac-user>@<mac-host> LAN_CIDR=<operator-lan-cidr> ./provision.sh
 # Re-run after the reboot that follows the NVIDIA driver install. The script is safe to run repeatedly.

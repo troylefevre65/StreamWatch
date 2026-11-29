@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-only
 # Installs the StreamWatch collector on the macOS appliance.
 # Usage:  ./install.sh                              # collector only
 #         ./install.sh "ssh-ed25519 AAAA... streamwatch-agent"   # also authorize the LLM box's key

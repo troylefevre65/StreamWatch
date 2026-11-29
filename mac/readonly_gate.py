@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only
 """Forced-command SSH gate for the StreamWatch agent.
 
 The LLM box's SSH key is installed with command="... readonly_gate.py",restrict so it can only
@@ -38,7 +39,7 @@ OPTIONAL_BINARIES = {
 }
 # RateCue CLI subcommands that only return format diagnostics without preferences or device identifiers.
 RATECUE_READONLY = [["--version"], ["version"], ["--help"], ["menu-status"], ["log-format"],
-                    ["first-track-trace", "export"]]
+                    ["decoder-status"], ["first-track-trace", "export"]]
 LOG_TIME_FORMATS = ("%Y-%m-%d %H:%M:%S%z", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M:%S.%f%z", "%Y-%m-%d %H:%M:%S.%f")
 SENSITIVE_COLUMNS = {
     "name", "artist", "album", "persistent_id", "raw_json",
