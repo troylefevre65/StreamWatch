@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a vulnerability
+    url: https://github.com/troylefevre65/StreamWatch/security/policy
+    about: Report security problems privately, as the security policy describes. Do not open a public issue.
+  - name: RateCue
+    url: https://github.com/troylefevre65/RateCue/issues
+    about: Problems with the RateCue app itself, including what it displays, belong in the RateCue repository.

@@ -1,0 +1,25 @@
+name: Feature request
+description: Something StreamWatch should observe, compare or report.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: question
+    attributes:
+      label: What question about Apple Music playback or RateCue would this answer?
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: What would be observed, and how could the result be checked or proven wrong?
+    validations:
+      required: true
+  - type: checkboxes
+    id: boundaries
+    attributes:
+      label: Boundaries
+      options:
+        - label: It only observes. It does not control playback, write audio hardware or change preferences.
+          required: true
+        - label: It keeps track metadata and device identity in the local database.
+          required: true

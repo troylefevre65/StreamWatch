@@ -1,6 +1,15 @@
 # StreamWatch
 
-StreamWatch is an autonomous local-LLM research agent built to improve [RateCue](https://github.com/troylefevre65/RateCue). It watches Apple Music on a dedicated appliance over long playback sessions. For every track it compares three ways of determining sample rate and bit depth, then researches each disagreement on the appliance, in the RateCue and LosslessSwitcher code, on GitHub and through DuckDuckGo. It writes up what it finds as draft RateCue issues.
+<p align="center"><strong>A patient listener for Apple Music: it watches every track, compares what each method says it is, and researches the disagreements.</strong></p>
+
+<p align="center">
+  <a href="https://github.com/troylefevre65/StreamWatch/actions/workflows/check.yml"><img src="https://github.com/troylefevre65/StreamWatch/actions/workflows/check.yml/badge.svg" alt="checks"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--only-blue.svg" alt="License: GPL-3.0-only"></a>
+  <img src="https://img.shields.io/badge/python-3.9%2B-lightgrey.svg" alt="Python 3.9 or later">
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-0.2.0-informational.svg" alt="Version 0.2.0"></a>
+</p>
+
+StreamWatch is an autonomous local-LLM research agent built to improve [RateCue](https://github.com/troylefevre65/RateCue), the macOS menu bar app that shows Apple Music's sample rate and bit depth. It watches Apple Music on a dedicated appliance over long playback sessions. For every track it compares three ways of determining sample rate and bit depth, then researches each disagreement on the appliance, in the RateCue and LosslessSwitcher code, on GitHub and through DuckDuckGo. It writes up what it finds as draft RateCue issues.
 
 See the [StreamWatch charter](CHARTER.md) for the authoritative mission, allowed authority, evidence doctrine, prohibited actions and human approval boundary. The agent's own system prompt implements the research subset of that charter; operations and security documentation describe the deployment boundaries.
 
@@ -39,11 +48,13 @@ For each track start, the `track_formats` view on the Mac puts three answers sid
 
 | Columns | Method | Source |
 |---|---|---|
-| `decoder_*` | **RateCue's method.** Music logs `fpfs_StartTrackPlaying` with a per-play lifecycle tag (`<0x…\|I/NDR.01>`), then `fpfs_ReportAudioPlaybackThroughFigLog … [SampleRate 96000] [BitDepth 24]` for the same lifecycle. The collector picks the lifecycle that started nearest the estimated playback start (observed time − player position, ±30 s). `decoder_competing` counts start/render lifecycles within 3 s, including ones that never produced a report. | `lifecycle_events` |
+| `decoder_*` | **RateCue's method.** Music logs `fpfs_StartTrackPlaying` with a per-play lifecycle tag (`<0x…\|I/NDR.01>`) when it starts buffering an item, then `fpfs_ReportAudioPlaybackThroughFigLog … [SampleRate 96000] [BitDepth 24]` for the same lifecycle when the item starts to render. The collector picks the report logged nearest the estimated playback start (observed time − player position), from 3 s before to 8 s after it. Buffering can begin minutes before the boundary, so the lifecycle's start time (`decoder_start_offset_s`, typically −10 to −25 s on a natural track change) does not place the track. A report with a rate and no depth is a lossy rendition. `decoder_competing` counts start/render lifecycles within 3 s of the selected lifecycle's start, including ones that never produced a report. | `lifecycle_events` |
 | `ls_*` | **LosslessSwitcher's method.** The nearest Music `audioCapabilities` lines (`asbdSampleRate`, `sdBitDepth`) within ±20 s. | `format_events` |
-| `ratecue_*` | **What RateCue displayed**, read from its `menu-status.json` snapshot at the end of the track: title, publication status, posterior, log-evidence status, detection time. | `ratecue_status` |
+| `ratecue_*` | **What RateCue displayed**, read from the last `menu-status.json` snapshot taken while the track was current: title, publication status, posterior, log-evidence status, detection time. | `ratecue_status` |
 
-`ratecue_vs_decoder` and `ls_vs_decoder` classify every play as `match`, `MISMATCH`, `ratecue_unknown`/`ls_no_depth`, `no_ratecue`/`ls_none` or `no_decoder`. The agent keeps a running scorecard of these classes. Each `MISMATCH`, each unknown depth that had decoder evidence, and each missing decoder report becomes a research lead. The lead names the playback, the lifecycle, the timing and the code file to examine.
+A track runs from its estimated start to the next track's. The collector notices a track change up to a poll late, so its own observation time is not the boundary: scoring by it credits the next track's first, still-unknown RateCue snapshot to the track that just ended. An earlier version of the view did that, and reported 194 of 427 plays as `ratecue_unknown` and 6 as `MISMATCH` over two days in which RateCue had never published a wrong lossless depth and had ended 139 of 399 plays without one. Two kinds of row are not plays of their own and are left out: Music showing the previous track with the new position for a moment at a boundary, and one play recorded twice.
+
+`ratecue_vs_decoder` and `ls_vs_decoder` classify every play as `match`, `MISMATCH`, `ratecue_unknown`/`ls_no_depth`, `no_ratecue`/`ls_none` or `no_decoder`. For a lossy rendition, displaying no depth is a `match` and displaying one is a `MISMATCH`. The agent keeps a running scorecard of these classes. Each `MISMATCH`, each unknown depth that had decoder evidence, and each missing decoder report becomes a research lead. The lead names the playback, the lifecycle, the timing and the code file to examine.
 
 **The decoder report is Music's own statement, not independent ground truth.** The agent treats it as the reference because it is the most direct evidence available. It is not the bit depth leaving the DAC.
 
@@ -53,6 +64,15 @@ The collector also learns private local playback transitions and a format cache
 from already-resolved tracks. When enough history exists, it predicts one and
 two track starts ahead and records queue sequence confidence, predicted rate and
 depth, the resolved outcome, and the actual format from `track_formats`.
+
+Music also announces formats itself, and the collector scores those announcements without any track
+identity. About a second into a track Music logs the highest eligible lossless variant of the next queue
+item (`queued`); when it starts buffering the item, typically 11–24 seconds before a natural track change,
+it logs the variant it chose (`prebuffered`). `queue_prediction_metrics` compares each with the item's first
+decoder report, per day and stage: hits, misses, items that played lossy, and how long before the report
+the notice was logged. Over the first two days of this deployment the chosen variant matched for all 321
+items that reported; the queued variant was wrong for 2 of 386. On a database that predates the table, the
+collector scores the lines already in `raw_log` once at startup.
 
 The deterministic engine is best-effort measurement only. Music does not expose
 an authoritative "Up Next" format API, so the collector cannot claim it knows a
@@ -143,7 +163,7 @@ The agent's key is locked to `readonly_gate.py` (`command=...,restrict` in `auth
 - run read-only SQL against the collector database; SQLite authorization blocks track names, artists, albums, persistent IDs and raw JSON snapshots, including aliases;
 - run `log show` for the exact Music-process predicate (with `--last` up to 3 h, or `--start`/`--end` up to 3 h apart; no archives or files);
 - run `system_profiler SPAudioDataType -json` (with identity-bearing fields removed), `pmset -g` and `sw_vers`;
-- run these RateCue CLI commands: `menu-status`, `log-format`, `--version` and `first-track-trace export`.
+- run these RateCue CLI commands: `menu-status`, `log-format`, `decoder-status`, `--version` and `first-track-trace export`.
 
 It cannot get a shell, write files, inspect arbitrary preference domains, change RateCue settings, or control Music. Reinstalling with the same public key replaces any older unrestricted entry with the forced read-only command.
 
@@ -227,3 +247,20 @@ After editing a dedicated-box service: `sudo systemctl restart streamwatch-agent
 Run `python3 -m unittest discover -s tests -v` after a change. The tests cover repeated-track detection, report association, competing lifecycle starts, stale device state, SQL privacy authorization, the agent-readable `track_formats` view, log/CLI allowlists, forced-key replacement, redirect checks, external-query redaction and transcript trimming. GitHub Actions runs these tests plus Python and shell syntax validation. Python dependencies are pinned in `llm-box/requirements.txt`.
 
 See [OPERATIONS.md](OPERATIONS.md) for service smoke tests, troubleshooting, upgrades and a 72-hour evidence capture, and [SECURITY.md](SECURITY.md) for trust boundaries and reporting.
+
+## Project guide
+
+- [Charter](CHARTER.md): the mission, what the collector and the agent may and may not do, and the evidence doctrine.
+- [Operations](OPERATIONS.md): installation checks, smoke tests, service commands and troubleshooting.
+- [Security model](SECURITY.md): trust boundaries, private data, and how to report a vulnerability.
+- [Model selection](MODEL-SELECTION.md): choosing and switching an OpenAI-compatible model host.
+- [Contributing](CONTRIBUTING.md) and [code of conduct](CODE_OF_CONDUCT.md): the development workflow and the boundaries a change must keep.
+- [Changelog](CHANGELOG.md): what each version adds and fixes.
+
+## License and credits
+
+Copyright © 2026 the StreamWatch contributors. StreamWatch is free software, licensed under the [GNU General Public License, version 3 only](LICENSE) (`GPL-3.0-only`), and comes with no warranty. Every source file carries an SPDX identifier.
+
+StreamWatch observes [RateCue](https://github.com/troylefevre65/RateCue) and follows its decoder-lifecycle patterns. Its comparison with the log-reading method follows the patterns of [LosslessSwitcher](https://github.com/vincentneo/LosslessSwitcher), by **Vincent Neo and the LosslessSwitcher contributors**. See [NOTICE](NOTICE) for the full attribution and the licenses of the Python packages the agent installs.
+
+StreamWatch is not affiliated with or endorsed by Apple, GitHub, DuckDuckGo or the LosslessSwitcher project. Apple Music is a trademark of Apple Inc.

@@ -1,0 +1,35 @@
+name: Bug report
+description: The collector, the gate or the agent does something wrong.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Redact track titles, artists, albums, persistent IDs, device names, hostnames, addresses, paths and credentials. Do not attach a database, a capture or an environment file.
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options: [Collector, Read-only gate, Research agent, Installation or provisioning, Documentation]
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Smallest query, log excerpt or command that shows it
+      render: text
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: macOS, StreamWatch revision and RateCue version
+      placeholder: macOS 15.5, StreamWatch 0.2.0 (abc1234), RateCue 0.2.0
+    validations:
+      required: true
