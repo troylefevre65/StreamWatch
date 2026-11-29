@@ -467,6 +467,11 @@ class AgentTests(unittest.TestCase):
                 "json_extract(data, '$.depth_hits') FROM prediction_daily_observations"
             ).fetchone()
             self.assertEqual(tuple(stored), (2, 2))
+            lead = kb.db.execute(
+                "SELECT priority, status FROM leads "
+                "WHERE rationale='resolved aggregate prediction metrics became available'"
+            ).fetchone()
+            self.assertEqual(tuple(lead), (5, "open"))
             kb.db.close()
 
     def test_observe_retries_predictions_without_new_tracks(self):
