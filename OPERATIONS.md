@@ -1,0 +1,327 @@
+# Operating StreamWatch
+
+StreamWatch has two independent failure domains. The Mac collector should keep recording when the model is unavailable; the agent should fail visibly and retry when storage or the Mac gate is unavailable. Verify both domains separately.
+
+For a repeatable model download, tool-call smoke test, StreamWatch switchover
+and rollback, follow [MODEL-SELECTION.md](MODEL-SELECTION.md). It uses the
+same fixed evidence across candidates rather than judging whatever Music
+happens to play during the test.
+
+## Paths
+
+On a dedicated LLM box:
+
+| Component | Path |
+|---|---|
+| Service configuration | `/etc/streamwatch/agent.env` |
+| Agent database | `/opt/streamwatch/agent.db` |
+| Current report | `/opt/streamwatch/report.md` |
+| Draft proposals | `/opt/streamwatch/proposals/` |
+| Git mirrors | `/opt/streamwatch/repos/` |
+| Agent service log | `journalctl -u streamwatch-agent` |
+
+On the Mac:
+
+| Component | Path |
+|---|---|
+| Collector and read-only gate | `~/streamwatch/` |
+| Playback database | `~/streamwatch/streamwatch.db` |
+| Collector log | `~/streamwatch/collector.err.log` and `collector.out.log` |
+| Collector LaunchAgent | `~/Library/LaunchAgents/com.streamwatch.collector.plist` |
+
+## Before a 72-hour session
+
+1. Record RateCue's Git commit, app build, Music/macOS versions, output model, transport and intended nominal rate.
+2. Ensure RateCue **Monitor Apple Music** is on and `menu-status.json` is current.
+3. Verify that the collector can read Music with Automation permission and that playback is expected to cross the transitions of interest.
+4. Confirm the model endpoint and `NO_THINK` behavior with an actual tool call.
+5. Start the collector before starting Music so track-start and log evidence are available from the beginning.
+6. Keep credentials only in the agent environment. Do not place a GitHub or model-server token in command output, a proposal or the repository.
+
+## Collector smoke test
+
+```bash
+launchctl print "gui/$(id -u)/com.streamwatch.collector" | \
+  grep -E 'state =|pid =|last exit code'
+tail -40 ~/streamwatch/collector.err.log
+sqlite3 ~/streamwatch/streamwatch.db \
+  "SELECT component,message,datetime(ts,'unixepoch','localtime') FROM collector_health ORDER BY ts DESC LIMIT 10;"
+```
+
+The collector should be `running` and the latest component messages should report polling startup, without repeated AppleScript or log-query errors. A stopped Music process is acceptable; errors are not.
+
+After starting playback, check one row:
+
+```bash
+sqlite3 -header ~/streamwatch/streamwatch.db \
+  "SELECT playback_id, started_local, decoder_rate_hz, decoder_bit_depth,
+          ratecue_rate_hz, ratecue_depth, ratecue_vs_decoder
+   FROM track_formats ORDER BY playback_id DESC LIMIT 5;"
+```
+
+Also confirm that the RateCue row has `published`, `priorOnly`, `withheldForConflict` or another expected state, rather than silently interpreting an absent snapshot as a detector result.
+
+Prediction metrics can be queried without exposing track identity:
+
+```bash
+sqlite3 -header ~/streamwatch/streamwatch.db \
+  "SELECT metric_date, horizon, prediction_count, pending_count,
+          sequence_hits, sequence_misses, rate_hits, rate_misses,
+          depth_hits, depth_misses, mean_sequence_confidence
+   FROM prediction_metrics ORDER BY metric_date DESC, horizon;"
+```
+
+New predictions remain pending until the next or second-next track boundary.
+They are useful for measurement and RateCue lead generation only; do not feed
+them into a hardware-write path.
+
+## Forced SSH gate smoke test
+
+From the LLM box:
+
+```bash
+sudo -u streamwatch ssh -i /opt/streamwatch/.ssh/id_ed25519 \
+  -o BatchMode=yes -o StrictHostKeyChecking=yes \
+  <mac-user>@<mac-host>.local \
+  "$(printf '%s' '{"op":"ping"}' | base64)"
+```
+
+Expected JSON is `{"ok": true, "db_exists": true}`. Use this single-SELECT request to prove that observations are queryable without track identity:
+
+```bash
+sudo -u streamwatch ssh -i /opt/streamwatch/.ssh/id_ed25519 \
+  -o BatchMode=yes -o StrictHostKeyChecking=yes \
+  <mac-user>@<mac-host>.local \
+  "$(printf '%s' '{"op":"sql","query":"SELECT playback_id,ratecue_vs_decoder FROM track_formats LIMIT 5"}' | base64)"
+```
+
+Rejects for `name`, `artist`, `album`, `persistent_id` or `raw_json` are expected. A gate error mentioning a private column while querying `track_formats` is not expected; it indicates an internal view/privacy mismatch.
+
+## OpenAI-compatible smoke test
+
+On the private model host, start or verify the configured model:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass `
+  -File .\llm-box\start-model-host.ps1 `
+  -ServerPath <path-to-llama-server> `
+  -ModelPath <path-to-gguf> `
+  -ListenHost <operator-approved-interface-address>
+```
+
+The startup script is idempotent. Loopback requires an authenticated tunnel for
+remote clients; a LAN bind requires a firewall rule limited to the agent host.
+Never expose an unauthenticated model endpoint to all local-network clients. It waits for the verified
+the operator-selected alias and refuses to replace a different model that is
+already using port 8080. Its logs are in
+`$env:TEMP\streamwatch-model-host`. To stop the host, identify the exact
+`llama-server.exe` PID and stop only that PID; the HTTP API does not expose a
+shutdown route.
+
+List models first:
+
+```bash
+curl -fsS http://<model-host>:8080/v1/models
+```
+
+Model listing alone is not sufficient. From the repository, run the exact
+OpenAI-compatible verifier:
+
+```bash
+python3 llm-box/model_smoke_test.py \
+  --base-url http://<model-host>:8080/v1 \
+  --model <model-alias>
+```
+
+It checks the response at `choices[0]`, where OpenAI-compatible servers place
+the result. StreamWatch expects:
+
+```text
+choices[0].finish_reason = tool_calls
+choices[0].message.tool_calls[0].function.name = finish_cycle
+```
+
+Model listing plus a textual `<tool_call>` or `<function-calls>` response is
+not sufficient. The server must be started with
+`--jinja --no-skip-chat-parsing` so the model output is exposed through
+OpenAI `message.tool_calls`.
+
+When `NO_THINK=1`, the request must carry:
+
+```json
+{"chat_template_kwargs":{"enable_thinking":false}}
+```
+
+The exact StreamWatch client is covered by
+`test_no_think_sends_openai_compatible_template_parameter`. A server that
+replies with 512 completion tokens and no tool call is spending the budget on
+reasoning and is not ready for autonomous cycles. The report's recent-cycle
+rows include tool-call, duplicate-call and `finish_cycle` metrics for model
+comparisons.
+
+## Agent health
+
+Dedicated-box service:
+
+```bash
+systemctl status streamwatch-agent --no-pager
+journalctl -u streamwatch-agent -n 100 --no-pager
+```
+
+Temporary same-Mac deployment:
+
+```bash
+launchctl print "gui/$(id -u)/com.streamwatch.agent" | \
+  grep -E 'state =|pid =|last exit code'
+tail -80 ~/streamwatch/agent.out.log
+```
+
+Healthy operation includes:
+
+- model requests returning `HTTP/1.1 200`;
+- tool calls succeeding against the Mac;
+- cycle rows eventually appearing in `agent.db`;
+- `report.md` being refreshed;
+- new collector observations after actual playback;
+- no credential or track identifiers in external-query logs.
+
+A process being alive is not enough. The agent can be alive while no cycle finishes, so also check:
+
+```bash
+sqlite3 -header ~/streamwatch/agent.db \
+  "SELECT id,mode,steps,exhausted,summary FROM cycles ORDER BY id DESC LIMIT 5;"
+```
+
+## Temporary agent on the Mac
+
+This mode is for a remote-model test while a dedicated LLM box is being built. It adds agent and web-research processes to the music appliance, so do not use it as the permanent 24/7 design.
+
+1. Install RateCue and turn **Monitor Apple Music** on.
+2. Turn on **Remote Login** for the forced localhost SSH connection.
+3. Create the private key and run the Mac installer:
+
+   ```bash
+   mkdir -p ~/streamwatch
+   ssh-keygen -q -t ed25519 -N '' -f ~/streamwatch/agent-key
+   RATECUE_BIN=<path-to-RateCue> ./mac/install.sh \
+     "$(cat ~/streamwatch/agent-key.pub)"
+   ```
+
+4. Create and populate a virtual environment:
+
+   ```bash
+   python3 -m venv ~/streamwatch/venv
+   ~/streamwatch/venv/bin/pip install -r llm-box/requirements.txt
+   ```
+
+5. Put `MAC_SSH=<your-user>@localhost`, `MAC_SSH_KEY=~/streamwatch/agent-key`, the remote `LLM_BASE_URL`, `LLM_MODEL` and `NO_THINK=1` in `~/streamwatch/agent.env`. Keep the file owner-readable only:
+
+   ```bash
+   chmod 600 ~/streamwatch/agent.env
+   ```
+
+6. For a foreground smoke test, source that environment and run the checked-out `llm-box/agent.py` with the venv. For unattended use, wrap those commands in a `~/streamwatch/run-agent.sh` script and a LaunchAgent that logs under `~/streamwatch/`. Do not put the LaunchAgent plist in the Git repository; it contains local paths.
+7. Confirm the forced-key query, OpenAI tool call, collector smoke test and completed agent cycle before leaving it unattended.
+
+Prefer low I/O and CPU priority (`Nice`, `LowPriorityIO`, `ProcessType=Background`) for the temporary LaunchAgent. Never move model weights or the inference service onto the collection appliance.
+
+## End-of-session capture
+
+Do not copy a live SQLite file directly. Use SQLite's backup command:
+
+```bash
+mkdir -p ~/streamwatch/captures/72h
+sqlite3 "$HOME/streamwatch/streamwatch.db" \
+  ".backup '$HOME/streamwatch/captures/72h/streamwatch.db'"
+sqlite3 /opt/streamwatch/agent.db \
+  ".backup '/tmp/agent.db'"
+```
+
+On the dedicated box, copy the backed-up agent database, `report.md`, `proposals/`, and the relevant service log into the same private capture directory. Record:
+
+- start/end timestamps and revision hashes;
+- RateCue, StreamWatch, macOS, Music and model version;
+- model, quantization, context and host;
+- output device, route, transport and intended nominal rate;
+- collection gaps or service restarts;
+- commands that were run during the session.
+
+Generate checksums:
+
+```bash
+find "$HOME/streamwatch/captures/72h" -type f -exec shasum -a 256 {} \;
+```
+
+Review the deterministic counts before the prose report. Any collector gap, stale RateCue snapshot or mismatched revision downgrades claims from that interval.
+
+## Upgrades
+
+Dedicated box:
+
+```bash
+git pull --ff-only
+sudo MAC_SSH=<mac-user>@<mac-host>.local \
+  LAN_CIDR=<LAN-CIDR> ./llm-box/provision.sh
+sudo systemctl restart streamwatch-agent
+```
+
+Mac collector:
+
+```bash
+git pull --ff-only
+RATECUE_BIN=<path-to-RateCue> ./mac/install.sh "<agent-public-key>"
+```
+
+Verify the installed collector and gate match the checked-out source:
+
+```bash
+shasum -a 256 mac/collector.py ~/streamwatch/collector.py
+shasum -a 256 mac/readonly_gate.py ~/streamwatch/readonly_gate.py
+```
+
+Do not replace either project with an unvalidated binary during active listening. If a collector upgrade changes the schema, take a SQLite backup first and run a smoke test before leaving it unattended.
+
+## Troubleshooting
+
+### No `playback_events`
+
+Check that Music is actually playing, Automation is allowed for `/usr/bin/python3`, and:
+
+```bash
+tail -40 ~/streamwatch/collector.err.log
+/usr/bin/osascript -e 'tell application "Music" to player state'
+```
+
+### The agent repeatedly uses the same tool
+
+The process is technically alive, but the model is not making progress. Do not trust the cycle summary. Stop or replace the model, reduce `MAX_STEPS` temporarily, and retain the collector data. Prefer a conventional instruction-following model.
+
+### No completed cycle
+
+Check model reachability, `NO_THINK`, token budget and `LLM_TIMEOUT`. The first cycle is allowed to take longer when it clones repositories. A model endpoint returning chat text is not enough if it never returns a tool call.
+
+### `track_formats` is denied as a private column
+
+Do not bypass the gate. Confirm the installed `collector.py` is from the same revision as `readonly_gate.py`, rebuild the view by restarting the collector, and rerun the SQL smoke query.
+
+### High collector CPU
+
+The expected design is a short-lived `log show` child, not a persistent `log stream`. Inspect:
+
+```bash
+launchctl print "gui/$(id -u)/com.streamwatch.collector"
+pgrep -P <collector-pid> 
+```
+
+If a persistent `log stream` exists, the installed collector is stale.
+
+### No RateCue snapshot
+
+Run RateCue with **Monitor Apple Music** enabled and inspect:
+
+```bash
+ls -l ~/Library/Application\ Support/RateCue/menu-status.json
+~/streamwatch/ratecue menu-status
+```
+
+An old or missing snapshot must remain `stale`, `no_ratecue` or unknown; it must not be reclassified as current evidence.
