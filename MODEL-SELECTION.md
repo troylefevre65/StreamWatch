@@ -5,6 +5,20 @@ changing the agent to fit whichever model happens to be loaded. A private
 OpenAI-compatible host is used for evaluation; a separate appliance remains the collector and
 RateCue appliance.
 
+## Switching models
+
+The agent takes five settings from its environment file: `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL`, `NO_THINK` and `CYCLE_PAUSE`, plus `LOG_SCOPE` for what it may send and `LLM_AUTH` for how it signs in (`key`, or `anthropic-login` to use the Anthropic CLI's login with no stored key). Any OpenAI-compatible endpoint works: Ollama, LM Studio, a llama.cpp server, or a hosted API such as Claude (`https://api.anthropic.com/v1`), OpenAI or OpenRouter. Change them and restart the agent.
+
+When the agent runs on the Mac beside RateCue, RateCue does this for you. **Advanced Diagnostics → Developer Mode → Agent Model** keeps a list of models, holds API keys in the Keychain, rewrites those settings when you select one, and restarts the agent. `RateCue developer model list | add | use | models | remove` is the same thing from a shell. It does not touch `AGENT_DB` or `REPORT_PATH`, so a switched model continues the same knowledge base; give a comparison run its own database as described under [Prepare a repeatable evaluation](#prepare-a-repeatable-evaluation).
+
+A hosted model is sent no sampling temperature unless `LLM_TEMPERATURE` sets one, and a model that thinks before it answers needs room for that in `LLM_MAX_TOKENS`: 2048 suits a small local model with thinking turned off, and 8192 is a safer start for a hosted one. `llm-box/model_smoke_test.py` works against either kind. Through Anthropic's OpenAI-compatible endpoint there is no prompt caching, and Anthropic describes that endpoint as meant for testing and comparison.
+
+Each cycle's log line reports the tokens it used, and the report carries the running total, so the cost of a hosted run is measured and not guessed.
+
+Otherwise the agent sends each endpoint the same request and adjusts once if it is refused: it switches `max_tokens` to `max_completion_tokens`, stops sending a temperature, or stops sending the chat-template option behind `NO_THINK`, whichever the endpoint names. A refused key stops the agent.
+
+A hosted model changes two things that a local one does not: the agent's working context leaves your network, and every cycle costs money. Read [Hosted models](SECURITY.md#hosted-models) first. The rest of this guide is about choosing and proving a local model, and its scorecard applies to a hosted one unchanged.
+
 ## Current host and baseline
 
 A private evaluation host can serve llama.cpp at an operator-configured endpoint:

@@ -58,6 +58,19 @@ RAW_KEEP_RE = re.compile(
     r"audio\s?format|output\s?device|fpfs_StartTrackPlaying|fpfs_Report|AudioGroup audio-|Rendition"
 )
 
+# Music logs the track title inside its mediaFormatinfo record. macOS writes <private> there unless a
+# log-privacy profile is installed; with one, the title is in the log. It is the only track metadata in
+# the records StreamWatch reads, and it never needs to leave the collector.
+TITLE_RE = re.compile(r"(mediaFormatinfo ')(.*?)(' , (?=[A-Za-z]+[,:])|$)", re.S)
+
+
+def redact_titles(text):
+    """Replaces the track title in Music's mediaFormatinfo records with a placeholder."""
+    if not isinstance(text, str) or "mediaFormatinfo '" not in text:
+        return text
+    return TITLE_RE.sub(lambda m: m.group(1) + "<title>" + m.group(3), text)
+
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS raw_log(
   id INTEGER PRIMARY KEY, ts REAL NOT NULL, subsystem TEXT, category TEXT, message TEXT);
@@ -418,6 +431,8 @@ class FormatParser:
     REPORT = re.compile(r"\[SampleRate ([0-9]{4,6})\] \[BitDepth ([0-9]{1,2})\]")
     LOSSLESS_DEPTHS = (16, 20, 24, 32)
     LOSSLESS_VARIANT = re.compile(r"AudioGroup audio-alac-stereo-([0-9]{5,6})-(16|20|24|32)\]")
+    # The selection record names its item as "<pointer> I/XXX.NN:", not "<pointer|I/XXX.NN>".
+    SELECTION_ITEM = re.compile(r"<(0x[0-9A-Fa-f]+)> (I/[A-Z0-9.]+):")
     REPORT_FORMAT = re.compile(r"\[AudioFormat (\w+)")
     REPORT_RENDITION = re.compile(r"\[Rendition ([^\]]+)\]")
     AUDIO_GROUP = re.compile(r"AudioGroup audio-([a-z0-9]+)-([a-z0-9]+)-([0-9]{5,6})(?:-(8|16|20|24|32)(?![0-9]))?")
@@ -467,12 +482,18 @@ class FormatParser:
 
     @classmethod
     def queue_prediction(cls, message, lifecycle):
-        """The lossless variant Music logged for a queue item before it played, if this line carries one."""
-        if not lifecycle:
-            return None
-        if "fpfsi_logHighestEligibleAlternate" in message:
-            stage = "queued"
-        elif "fpfs_StartTrackPlaying" in message and "playback switches" in message:
+        """The lossless variant Music logged for a queue item before it played, if this line carries one.
+
+        'queued' comes from the variant-selection record, which Music logs as public. The neighbouring
+        "highest eligible alternate" record carries its variant as a private field, which reads <private>
+        unless a log-privacy profile is installed, so it is not used."""
+        if "fpfs_ReportVariantSwitchStart" in message:
+            item = cls.SELECTION_ITEM.search(message)
+            target = message.find("] to [")
+            if not item or target < 0:
+                return None
+            stage, lifecycle, message = "queued", f"{item.group(1)}|{item.group(2)}", message[target:]
+        elif lifecycle and "fpfs_StartTrackPlaying" in message and "playback switches" in message:
             stage = "prebuffered"
         else:
             return None
@@ -497,7 +518,7 @@ class FormatParser:
                 p["bd"] = int(m.group(1))
             elif "sdBitRate" in message:
                 p["lossy"] = True
-            p["raw"].append(message[:500])
+            p["raw"].append(redact_titles(message)[:500])
             p["ts"] = ts
             if p["sr"] is not None and (p["bd"] is not None or p["lossy"]):
                 events.append(dict(source="music.audioCapabilities", priority=1, sample_rate_hz=p["sr"],
@@ -792,7 +813,7 @@ def backfill_queue_predictions(store):
             return 0
         rows = store.conn.execute(
             "SELECT ts, message FROM raw_log WHERE message LIKE '%fpfs_StartTrackPlaying%' "
-            "OR message LIKE '%fpfsi_logHighestEligibleAlternate%' ORDER BY ts").fetchall()
+            "OR message LIKE '%fpfs_ReportVariantSwitchStart%' ORDER BY ts").fetchall()
         added = 0
         for ts, message in rows:
             lifecycle = FormatParser.LIFECYCLE.search(message or "")
@@ -857,7 +878,7 @@ class Collector:
                         self.store.insert(table, ts=ts, **row)
                     if RAW_KEEP_RE.search(msg):
                         self.store.insert("raw_log", ts=ts, subsystem=entry.get("subsystem"),
-                                          category=entry.get("category"), message=msg[:4000])
+                                          category=entry.get("category"), message=redact_titles(msg)[:4000])
                 cutoff = time.time() - LOG_LOOKBACK - 10
                 seen = {signature: ts for signature, ts in seen.items() if ts >= cutoff}
             except (OSError, subprocess.TimeoutExpired, RuntimeError) as e:

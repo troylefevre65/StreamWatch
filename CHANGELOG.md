@@ -8,6 +8,14 @@ Works with RateCue 0.2.0 and earlier.
 
 ### Added
 
+- **Hosted models.** The agent can run against a hosted OpenAI-compatible endpoint as well as a private one. When an endpoint rejects a request option it does not support (`max_tokens`, `temperature`, the chat-template option that turns thinking off), the agent drops or renames that option and retries at once. When an endpoint refuses the API key, the agent stops instead of retrying.
+- `LLM_AUTH=anthropic-login`. The agent takes a short-lived token from the Anthropic CLI's login (`ant auth login`) and renews it as it expires, so no key is stored in its settings.
+- When a provider reports that the account has no credit, the agent stops as it does for a refused key, instead of retrying.
+- `LLM_TEMPERATURE`. Unset, the agent sends a temperature of 0.4 to a model on its machine or network and none to a hosted one, since current hosted models accept only their own default. `none` sends no temperature anywhere.
+- Token use. Each cycle's log line carries the input and output tokens the endpoint reported, and the report states the total for its knowledge base. On a hosted model that is the bill.
+- `model_smoke_test.py` asks a hosted endpoint the way it accepts: Anthropic's model list with its own key header, no temperature or chat-template option, and room for a model that thinks before it answers.
+- `LOG_SCOPE`. With `playback`, a `log show` result reaches the model with only Music's playback and audio subsystems and without URL query strings. Unset, it is `playback` for an endpoint that is not on this machine or a private network, and `all` otherwise.
+- Track titles are replaced in Music's `mediaFormatinfo` record: by the collector before it stores a log line, by the gate in every result, and by the agent in everything the Mac returns. macOS only writes the title there when a log-privacy profile is installed.
 - `queue_prediction_metrics`: Music's own advance notice of a queue item's format, when it queues the item and when it starts buffering it, scored against the item's first decoder report. A database that predates the table is scored once from the log lines it already holds.
 - The gate allows RateCue's read-only `decoder-status` command.
 - The collector reads the displayed format from the explicit fields RateCue 0.2 publishes, and understands both the new (`96 kHz / 24-bit`) and the earlier (`96k / 24`) menu title.
@@ -15,6 +23,7 @@ Works with RateCue 0.2.0 and earlier.
 
 ### Changed
 
+- The `queued` stage of `queue_predictions` is read from Music's variant-selection record, whose fields are public, instead of the "highest eligible alternate" record, whose variant needs a log-privacy profile.
 - `track_formats` selects the decoder report by when it was logged, which is the audible boundary, instead of by when Music began buffering the item.
 - `ratecue_*` is the last snapshot taken while the track was current.
 - A decoder report with a rate and no depth is recorded as a lossy rendition. For such a play, displaying no depth is a `match` and displaying one is a `MISMATCH`.
@@ -29,5 +38,5 @@ Works with RateCue 0.2.0 and earlier.
 
 First public release: the collector, the read-only SSH gate, the research agent, the three-way comparison, and best-effort sequence prediction metrics.
 
-[0.2.0]: https://github.com/troylefevre65/StreamWatch/compare/df856e0...main
+[0.2.0]: https://github.com/troylefevre65/StreamWatch/releases/tag/v0.2.0
 [0.1.0]: https://github.com/troylefevre65/StreamWatch/commits/df856e0

@@ -49,6 +49,20 @@ PRIVATE_TABLES = {"prediction_events", "track_format_cache", "track_transitions"
 PRIVATE_SQL_FUNCTIONS = {"load_extension", "readfile", "writefile"}
 
 
+# Music logs the track title inside its mediaFormatinfo record. macOS writes <private> there unless a
+# log-privacy profile is installed; with one, the title is in the log. It is the only track metadata in
+# the records StreamWatch reads, and it never needs to leave the collector.
+TITLE_RE = re.compile(r"(mediaFormatinfo ')(.*?)(' , (?=[A-Za-z]+[,:])|$)", re.S)
+
+
+def redact_titles(text):
+    """Replaces the track title in Music's mediaFormatinfo records with a placeholder."""
+    if not isinstance(text, str) or "mediaFormatinfo '" not in text:
+        return text
+    return TITLE_RE.sub(lambda m: m.group(1) + "<title>" + m.group(3), text)
+
+
+
 def _duration_seconds(text):
     m = re.fullmatch(r"(\d+)([smhd]?)", text or "")
     if not m:
@@ -161,6 +175,7 @@ def run_cmd(argv):
             text = _safe_audio_profile(text)
         except (json.JSONDecodeError, TypeError, ValueError):
             return {"ok": False, "error": "system_profiler returned an unexpected audio report"}
+    text = redact_titles(text)
     truncated = len(text) > MAX_OUTPUT
     return {"ok": out.returncode == 0, "exit_code": out.returncode, "truncated": truncated,
             "output": text[:MAX_OUTPUT]}
@@ -231,6 +246,8 @@ def run_sql(query):
         return {"ok": False, "error": f"sqlite: {e}"}
     finally:
         conn.close()
+    # Rows the collector stored before it redacted titles itself still hold them.
+    rows = [tuple(redact_titles(cell) for cell in row) for row in rows[:MAX_ROWS + 1]]
     return {"ok": True, "columns": cols, "rows": rows[:MAX_ROWS], "truncated": len(rows) > MAX_ROWS}
 
 
