@@ -220,6 +220,8 @@ This mode is for a remote-model test while a dedicated LLM box is being built. I
    chmod 600 ~/streamwatch/agent.env
    ```
 
+   To use a different model later, change those settings and restart the agent, or select one in RateCue under **Developer Mode → Agent Model**. For an endpoint outside your network, read [Hosted models](SECURITY.md#hosted-models) first; the agent then defaults to `LOG_SCOPE=playback`.
+
 6. For a foreground smoke test, source that environment and run the checked-out `llm-box/agent.py` with the venv. For unattended use, wrap those commands in a `~/streamwatch/run-agent.sh` script and a LaunchAgent that logs under `~/streamwatch/`. Do not put the LaunchAgent plist in the Git repository; it contains local paths.
 7. Confirm the forced-key query, OpenAI tool call, collector smoke test and completed agent cycle before leaving it unattended.
 

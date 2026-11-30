@@ -35,6 +35,7 @@ except ImportError:
     sys.modules["openai"] = fake_openai
 
 agent = load("streamwatch_agent", "llm-box/agent.py")
+smoke = load("streamwatch_smoke", "llm-box/model_smoke_test.py")
 model_eval_seed = load("streamwatch_model_eval_seed", "llm-box/model_eval_seed.py")
 
 
@@ -365,10 +366,13 @@ class TrackBoundaryTests(unittest.TestCase):
 class QueuePredictionTests(unittest.TestCase):
     """Music's own advance notice of a queue item's format, scored against the item's first report."""
 
-    QUEUED = ("<<<< FigStreamPlayer >>>> fpfsi_logHighestEligibleAlternate: [QE Critical][0x7ba4dfe400|P/ZA]: "
-              "<0x7bb5e55c00|I/DSN.01>: Highest peak bitrate Alternate\n<FigAlternate( 1):[0x7bb66e2f80] "
-              "[Peak/Avg 1014500/915939] [AudioOnly] [AudioGroup audio-alac-stereo-192000-24] [alac] "
-              "[StableID 1qog90n7l]>")
+    QUEUED = ("<<<< FigStreamPlayer >>>> fpfs_ReportCriticalThroughFigLog: fpfs_ReportVariantSwitchStart: "
+              "[0x7ba4dfe400]: <0x7bb5e55c00> I/DSN.01: (2172): starting switch up from [<FigAlternate( 0):[0x0] "
+              "[Pathway (null)] [Score 0.000]>] to [<FigAlternate( 1):[0x7bb66e2f80] [Peak/Avg 1014500/915939] "
+              "[AudioOnly] [AudioGroup audio-alac-stereo-192000-24] [alac] [StableID 1qog90n7l]>]")
+    # The neighbouring record, as a Mac without a log-privacy profile writes it.
+    HIGHEST = ("<<<< FigStreamPlayer >>>> fpfsi_logHighestEligibleAlternate: [QE Critical][0x7ba4dfe400|P/ZA]: "
+               "<0x7bb5e55c00|I/DSN.01>: Highest peak bitrate Alternate <private> ")
     START = ("<<<< FigStreamPlayer >>>> fpfs_StartTrackPlaying: [QE Critical][0x7ba4dfe400|P/ZA]: "
              "<0x7bb5e55c00|I/DSN.01>: (2171): playback switches; startTime nan desiredRate is 1.000000 "
              "rate 0.000000 at currentTime 0.000000 track 1 first image 0 Variant [<FigAlternate( 1):"
@@ -388,6 +392,12 @@ class QueuePredictionTests(unittest.TestCase):
         self.assertEqual(self.predictions(parser, 200.0, self.START), [dict(
             lifecycle="0x7bb5e55c00|I/DSN.01", stage="prebuffered", sample_rate_hz=48000.0, bit_depth=24)])
         self.assertEqual(self.predictions(parser, 218.0, self.REPORT), [])
+        # The record whose variant is a private field is not read; a change of rendition takes the "to" variant.
+        self.assertEqual(self.predictions(parser, 11.0, self.HIGHEST), [])
+        stepped = self.QUEUED.replace(
+            "from [<FigAlternate( 0):[0x0] [Pathway (null)] [Score 0.000]>]",
+            "from [<FigAlternate( 2):[0x7bb4c9d400] [AudioOnly] [AudioGroup audio-alac-stereo-48000-24] [alac]>]")
+        self.assertEqual(self.predictions(parser, 12.0, stepped)[0]["sample_rate_hz"], 192000.0)
         # A lossy variant, a video item and the variant-less second start line predict nothing.
         self.assertEqual(self.predictions(parser, 1.0, self.START.replace(
             "audio-alac-stereo-48000-24] [alac]", "audio-stereo-256] [mp4a.40.2]")), [])
@@ -449,6 +459,184 @@ class QueuePredictionTests(unittest.TestCase):
                 self.assertTrue(result["ok"], result.get("error"))
                 self.assertEqual([list(row) for row in result["rows"]], [["prebuffered", 2], ["queued", 0]])
                 self.assertTrue(gate.run_sql("SELECT lifecycle, stage FROM queue_predictions LIMIT 1")["ok"])
+
+
+class TitleRedactionTests(unittest.TestCase):
+    """Music logs the track title in one record. It must not reach the agent, whatever model it uses."""
+
+    PLAIN = ("play> cm>> mediaFormatinfo 'Heroes' , audioCapabilities: 0x0 -> 0x4, 0x0 -> 0x4, "
+             "asbdFormatID = qlac, lossless, asbdNumChannels = 2, asbdSampleRate = 44.1 kHz")
+
+    def test_title_is_replaced_and_the_format_kept(self):
+        for redact in (collector.redact_titles, gate.redact_titles):
+            self.assertEqual(redact(self.PLAIN), self.PLAIN.replace("'Heroes'", "'<title>'"))
+            # Apostrophes and commas inside a title do not end it early.
+            tricky = self.PLAIN.replace("Heroes", "Rock 'n' , Roll (Isn't It Time)")
+            self.assertEqual(redact(tricky), self.PLAIN.replace("'Heroes'", "'<title>'"))
+            enhanced = self.PLAIN.replace("' , audioCapabilities", "' , songEnhanced, audioCapabilities")
+            self.assertEqual(redact(enhanced), enhanced.replace("'Heroes'", "'<title>'"))
+            # A record cut off inside the title is redacted to its end.
+            self.assertEqual(redact("play> cm>> mediaFormatinfo 'A Very Long Ti"), "play> cm>> mediaFormatinfo '<title>")
+            # Two records joined into one stored value are each redacted.
+            joined = self.PLAIN + " | " + self.PLAIN.replace("Heroes", "Ashes")
+            self.assertNotIn("Heroes", redact(joined))
+            self.assertNotIn("Ashes", redact(joined))
+            self.assertEqual(redact(joined).count("asbdSampleRate"), 2)
+            # Other records, and values that are not text, pass through.
+            other = "ACAppleLosslessDecoder.cpp:679 subType = 'alac', inputFormat = 0x0"
+            self.assertEqual(redact(other), other)
+            self.assertEqual(redact(None), None)
+            self.assertEqual(redact(44100.0), 44100.0)
+
+    def test_collector_stores_and_gate_returns_no_title(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = str(pathlib.Path(temp) / "streamwatch.db")
+            store = collector.Store(path)
+            parser = collector.FormatParser()
+            # What the parser keeps for a format event is redacted, and the sample rate is still read.
+            events = [row for table, row in parser.feed(5.0, self.PLAIN + ", sdBitDepth = 16 bit") if table == "format_events"]
+            self.assertEqual(events[0]["sample_rate_hz"], 44100.0)
+            self.assertNotIn("Heroes", events[0]["raw_message"])
+            # A row stored before the collector redacted titles is redacted on the way out.
+            store.insert("raw_log", ts=1.0, subsystem="com.apple.Music", category="ampplay", message=self.PLAIN)
+            store.conn.close()
+            with mock.patch.object(gate, "DB_PATH", path):
+                result = gate.run_sql("SELECT ts, message FROM raw_log")
+            self.assertTrue(result["ok"], result.get("error"))
+            self.assertNotIn("Heroes", json.dumps(result, default=str))
+            self.assertIn("<title>", result["rows"][0][1])
+            self.assertIn("asbdSampleRate = 44.1 kHz", result["rows"][0][1])
+
+    def test_command_output_is_redacted(self):
+        completed = subprocess.CompletedProcess([], 0, stdout=self.PLAIN + "\n", stderr="")
+        with mock.patch.object(gate, "validate_argv", return_value=(True, "")), \
+             mock.patch.object(gate, "resolve_binary", return_value="/usr/bin/log"), \
+             mock.patch.object(gate.subprocess, "run", return_value=completed):
+            result = gate.run_cmd(["log", "show"])
+        self.assertTrue(result["ok"])
+        self.assertNotIn("Heroes", result["output"])
+        self.assertIn("<title>", result["output"])
+
+
+class HostedEndpointTests(unittest.TestCase):
+    """What the agent lets through when the model is not on this machine or network."""
+
+    COMPACT = "\n".join([
+        "Timestamp               Ty Process[PID:TID]",
+        "2026-11-29 10:00:00.100 Df Music[501:a1] [com.apple.coremedia:] fpfs_StartTrackPlaying <0x1|I/ABC.01>",
+        "    continued detail of the coremedia entry",
+        "2026-11-29 10:00:00.200 Df Music[501:a2] [com.apple.AppleMediaServices:Account] DSID 1234567890",
+        "    second line of the account entry",
+        "2026-11-29 10:00:00.300 Df Music[501:a3] [com.apple.coreaudio:HAL] device rate 96000",
+        "2026-11-29 10:00:00.400 Df Music[501:a4] [com.apple.network:connection] https://example.com/a?token=abc",
+        "2026-11-29 10:00:00.500 Df Music[501:a5] [com.apple.coremedia:] asset https://example.com/x.m3u8?sig=zzz&u=1 ok",
+    ])
+
+    def test_endpoint_location(self):
+        for url in ("http://127.0.0.1:11434/v1", "http://localhost:1234/v1", "http://192.168.0.20:8080/v1",
+                    "http://10.0.0.4/v1", "http://[::1]:8080/v1", "http://studio.local:8080/v1", "http://llm-box/v1",
+                    "http://100.100.4.2/v1"):
+            self.assertTrue(agent.endpoint_is_local(url), url)
+        for url in ("https://api.anthropic.com/v1", "https://api.openai.com/v1", "https://8.8.8.8/v1", "", "nonsense"):
+            self.assertFalse(agent.endpoint_is_local(url), url)
+
+    def test_scope_follows_endpoint_unless_set(self):
+        with mock.patch.object(agent, "LOG_SCOPE", ""), mock.patch.object(agent, "LLM_BASE_URL", "https://api.openai.com/v1"):
+            self.assertEqual(agent.log_scope(), "playback")
+        with mock.patch.object(agent, "LOG_SCOPE", ""), mock.patch.object(agent, "LLM_BASE_URL", "http://192.168.0.20:8080/v1"):
+            self.assertEqual(agent.log_scope(), "all")
+        with mock.patch.object(agent, "LOG_SCOPE", "playback"), mock.patch.object(agent, "LLM_BASE_URL", "http://127.0.0.1/v1"):
+            self.assertEqual(agent.log_scope(), "playback")
+        with mock.patch.object(agent, "LOG_SCOPE", "everything"), mock.patch.object(agent, "LLM_BASE_URL", "https://api.openai.com/v1"):
+            self.assertEqual(agent.log_scope(), "playback")
+
+    def test_playback_scope_keeps_only_playback_and_audio_entries(self):
+        out = agent.scope_log_output(self.COMPACT)
+        self.assertIn("fpfs_StartTrackPlaying", out)
+        self.assertIn("continued detail of the coremedia entry", out)
+        self.assertIn("device rate 96000", out)
+        self.assertNotIn("DSID", out)
+        self.assertNotIn("second line of the account entry", out)
+        self.assertNotIn("com.apple.network", out)
+        self.assertNotIn("Timestamp", out)
+        self.assertIn("https://example.com/x.m3u8?<query> ok", out)
+        self.assertNotIn("sig=zzz", out)
+        self.assertIn("[2 entries from other subsystems withheld", out)
+
+    def test_playback_scope_reads_ndjson_and_withholds_what_it_cannot_parse(self):
+        lines = [json.dumps({"subsystem": "com.apple.coremedia", "eventMessage": "keep me"}),
+                 json.dumps({"subsystem": "com.apple.amp.iTunesCloud", "eventMessage": "drop me"}),
+                 json.dumps({"eventMessage": "no subsystem"})]
+        out = agent.scope_log_output("\n".join(lines))
+        self.assertIn("keep me", out)
+        self.assertNotIn("drop me", out)
+        self.assertNotIn("no subsystem", out)
+        pretty = '[{\n  "subsystem" : "com.apple.coremedia",\n  "eventMessage" : "pretty"\n}]'
+        self.assertNotIn("pretty", agent.scope_log_output(pretty))
+        self.assertIn("withheld", agent.scope_log_output(pretty))
+
+    def test_gate_results_are_sanitized_before_the_model_sees_them(self):
+        title = "mediaFormatinfo 'Secret Song' , channelCount: 2"
+        rows = agent.sanitize_gate_result({"op": "sql"}, {"ok": True, "columns": ["m"], "rows": [[title, 3]]}, "all")
+        self.assertEqual(rows["rows"], [["mediaFormatinfo '<title>' , channelCount: 2", 3]])
+        request = {"op": "cmd", "argv": ["log", "show", "--last", "1m"]}
+        everything = agent.sanitize_gate_result(request, {"ok": True, "output": self.COMPACT + "\n" + title}, "all")
+        self.assertIn("DSID", everything["output"])
+        self.assertNotIn("Secret Song", everything["output"])
+        scoped = agent.sanitize_gate_result(request, {"ok": True, "output": self.COMPACT}, "playback")
+        self.assertNotIn("DSID", scoped["output"])
+        other = agent.sanitize_gate_result({"op": "cmd", "argv": ["sw_vers"]}, {"ok": True, "output": "macOS 27"}, "playback")
+        self.assertEqual(other["output"], "macOS 27")
+        self.assertEqual(agent.sanitize_gate_result(request, {"ok": False, "error": "x"}, "playback"), {"ok": False, "error": "x"})
+
+
+class SmokeTestTests(unittest.TestCase):
+    """The endpoint check asks a hosted model the way it will accept."""
+
+    REPLY = {"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [{"function": {
+        "name": "finish_cycle", "arguments": json.dumps({"summary": "ok", "exhausted": False})}}]}}],
+        "usage": {"prompt_tokens": 400, "completion_tokens": 60}}
+
+    def run_against(self, base_url, model):
+        calls = []
+
+        def fake(url, *, body=None, api_key="", timeout=30):
+            calls.append((url, body))
+            return {"data": [{"id": model}]} if body is None else self.REPLY
+
+        with mock.patch.object(smoke, "request_json", fake), mock.patch("builtins.print"):
+            smoke.run(base_url, model, "key", 30, True)
+        return calls[1][1]
+
+    def test_local_and_hosted_requests_differ(self):
+        local = self.run_against("http://192.168.0.20:8080/v1", "local-model")
+        self.assertEqual(local["temperature"], 0.2)
+        self.assertEqual(local["chat_template_kwargs"], {"enable_thinking": False})
+        hosted = self.run_against("https://api.anthropic.com/v1/", "claude-haiku-5-5")
+        self.assertNotIn("temperature", hosted)
+        self.assertNotIn("chat_template_kwargs", hosted)
+        self.assertEqual(hosted["max_tokens"], 2048)
+
+    def test_the_key_goes_in_the_header_each_route_expects(self):
+        seen = []
+
+        class Reply:
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+            def read(self): return b"{}"
+
+        def opener(request, timeout=None):
+            seen.append({k.lower(): v for k, v in request.header_items()})
+            return Reply()
+
+        with mock.patch.object(smoke.urllib.request, "urlopen", opener):
+            smoke.request_json("https://api.anthropic.com/v1/models", api_key="k")
+            smoke.request_json("https://api.anthropic.com/v1/chat/completions", body={}, api_key="k")
+            smoke.request_json("https://api.openai.com/v1/models", api_key="k")
+        self.assertEqual(seen[0].get("x-api-key"), "k")
+        self.assertNotIn("authorization", seen[0])
+        self.assertEqual(seen[1].get("authorization"), "Bearer k")
+        self.assertEqual(seen[2].get("authorization"), "Bearer k")
 
 
 class GateTests(unittest.TestCase):
@@ -666,6 +854,146 @@ class AgentTests(unittest.TestCase):
             request["extra_body"]["chat_template_kwargs"]["enable_thinking"],
             False,
         )
+
+    @staticmethod
+    def refusal(status, message):
+        error = Exception(message)
+        error.status_code = status
+        return error
+
+    def test_agent_stops_sending_an_option_a_model_server_refuses(self):
+        client = mock.Mock()
+        client.chat.completions.create.side_effect = [
+            self.refusal(400, "Unsupported parameter: 'max_tokens' is not supported with this model. "
+                              "Use 'max_completion_tokens' instead."),
+            self.refusal(400, "Unrecognized request argument supplied: chat_template_kwargs"),
+            self.refusal(400, "Unsupported value: 'temperature' does not support 0.4 with this model."),
+            "completion",
+        ]
+        instance = agent.Agent.__new__(agent.Agent)
+        instance.llm = client
+        with mock.patch.object(agent, "NO_THINK", True), mock.patch.object(agent.time, "sleep") as sleep:
+            self.assertEqual(instance.chat([{"role": "user", "content": "test"}], []), "completion")
+        # Each refusal was answered by changing the request, not by waiting.
+        sleep.assert_not_called()
+        request = client.chat.completions.create.call_args.kwargs
+        self.assertNotIn("max_tokens", request)
+        self.assertEqual(request["max_completion_tokens"], agent.LLM_MAX_TOKENS)
+        self.assertNotIn("extra_body", request)
+        self.assertNotIn("temperature", request)
+        self.assertEqual(request["tool_choice"], "auto")
+        # The adjustment is remembered for the next call.
+        client.chat.completions.create.side_effect = ["again"]
+        self.assertEqual(instance.chat([], []), "again")
+        self.assertIn("max_completion_tokens", client.chat.completions.create.call_args.kwargs)
+
+    def test_a_hosted_model_is_sent_no_temperature_and_its_usage_is_counted(self):
+        instance = agent.Agent.__new__(agent.Agent)
+        with mock.patch.object(agent, "LLM_BASE_URL", "https://api.anthropic.com/v1"):
+            self.assertNotIn("temperature", instance.chat_request([], []))
+        local = agent.Agent.__new__(agent.Agent)
+        with mock.patch.object(agent, "LLM_BASE_URL", "http://192.168.0.20:8080/v1"):
+            self.assertEqual(local.chat_request([], [])["temperature"], 0.4)
+        for setting, expected in (("0.7", 0.7), ("none", None)):
+            chosen = agent.Agent.__new__(agent.Agent)
+            with mock.patch.object(agent, "LLM_TEMPERATURE", setting), \
+                    mock.patch.object(agent, "LLM_BASE_URL", "https://api.anthropic.com/v1"):
+                self.assertEqual(chosen.chat_request([], []).get("temperature"), expected)
+
+        counted = agent.Agent.__new__(agent.Agent)
+        counted.cycle_tokens = [0, 0]
+        counted.llm = mock.Mock()
+        counted.llm.chat.completions.create.side_effect = [
+            types.SimpleNamespace(usage=types.SimpleNamespace(prompt_tokens=1200, completion_tokens=300)),
+            types.SimpleNamespace(usage=types.SimpleNamespace(prompt_tokens=1500, completion_tokens=None)),
+            types.SimpleNamespace(usage=None),
+            "a server that reports no usage",
+        ]
+        for _ in range(4):
+            counted.chat([], [])
+        self.assertEqual(counted.cycle_tokens, [2700, 300])
+
+    def test_a_login_supplies_tokens_and_is_renewed(self):
+        tokens = iter(["token-1", "token-2", "token-3"])
+        built = []
+
+        def fake_openai(**kwargs):
+            built.append(kwargs)
+            client = mock.Mock()
+            client.chat.completions.create.side_effect = lambda **request: f"answered with {kwargs['api_key']}"
+            return client
+
+        with mock.patch.object(agent, "LLM_AUTH", "anthropic-login"), \
+                mock.patch.object(agent, "LLM_BASE_URL", "https://api.anthropic.com/v1"), \
+                mock.patch.object(agent, "login_token", lambda: next(tokens)), \
+                mock.patch.object(agent, "OpenAI", fake_openai):
+            instance = agent.Agent.__new__(agent.Agent)
+            instance.connect()
+            self.assertEqual(built[0]["api_key"], "token-1")
+            self.assertEqual(built[0]["default_headers"], {"anthropic-beta": "oauth-2025-04-20"})
+            self.assertEqual(instance.chat([], []), "answered with token-1")
+            # An old token is replaced before the next request.
+            instance.llm_connected -= agent.LOGIN_TOKEN_MAX_AGE + 1
+            self.assertEqual(instance.chat([], []), "answered with token-2")
+            # A token refused in between renewals is replaced once, and the request repeated.
+            instance.llm.chat.completions.create.side_effect = self.refusal(401, "expired")
+            self.assertEqual(instance.chat([], []), "answered with token-3")
+            self.assertEqual(len(built), 3)
+
+    def test_the_login_token_comes_from_the_cli_and_never_from_the_environment(self):
+        ran = {}
+
+        def fake_run(argv, **kwargs):
+            ran["argv"], ran["env"] = argv, kwargs["env"]
+            return types.SimpleNamespace(returncode=0, stdout="sk-ant-oat01-example\n", stderr="")
+
+        with mock.patch.object(agent, "anthropic_cli", lambda: "/opt/homebrew/bin/ant"), \
+                mock.patch.object(agent.subprocess, "run", fake_run), \
+                mock.patch.dict(agent.os.environ, {"ANTHROPIC_API_KEY": "stale", "ANTHROPIC_AUTH_TOKEN": "stale"}):
+            self.assertEqual(agent.login_token(), "sk-ant-oat01-example")
+        self.assertEqual(ran["argv"], ["/opt/homebrew/bin/ant", "auth", "print-credentials", "--access-token"])
+        self.assertNotIn("ANTHROPIC_API_KEY", ran["env"])
+        self.assertNotIn("ANTHROPIC_AUTH_TOKEN", ran["env"])
+        for result in (types.SimpleNamespace(returncode=1, stdout="", stderr="not logged in"),
+                       types.SimpleNamespace(returncode=0, stdout='{"access_token": "x", "more": 1}', stderr="")):
+            with mock.patch.object(agent, "anthropic_cli", lambda: "/opt/homebrew/bin/ant"), \
+                    mock.patch.object(agent.subprocess, "run", lambda *a, **k: result):
+                with self.assertRaises(agent.LLMRefused):
+                    agent.login_token()
+        with mock.patch.object(agent, "anthropic_cli", lambda: None):
+            with self.assertRaises(agent.LLMRefused):
+                agent.login_token()
+
+    def test_an_account_without_credit_stops_the_agent_instead_of_retrying(self):
+        instance = agent.Agent.__new__(agent.Agent)
+        instance.llm = mock.Mock()
+        instance.llm.chat.completions.create.side_effect = self.refusal(
+            400, "Your credit balance is too low to access the Anthropic API.")
+        with mock.patch.object(agent.time, "sleep") as sleep:
+            with self.assertRaises(agent.LLMRefused) as raised:
+                instance.chat([], [])
+        sleep.assert_not_called()
+        self.assertIn("no credit", str(raised.exception))
+        self.assertEqual(instance.llm.chat.completions.create.call_count, 1)
+        self.assertIsNotNone(agent.account_refusal(402, "payment required"))
+        self.assertIsNotNone(agent.account_refusal(429, "insufficient_quota"))
+        self.assertIsNone(agent.account_refusal(429, "rate limit exceeded"))
+        self.assertIsNone(agent.account_refusal(400, "model not found"))
+
+    def test_agent_does_not_retry_a_refused_key_or_adapt_to_an_unrelated_refusal(self):
+        instance = agent.Agent.__new__(agent.Agent)
+        instance.llm = mock.Mock()
+        instance.llm.chat.completions.create.side_effect = self.refusal(401, "Incorrect API key provided")
+        with mock.patch.object(agent.time, "sleep") as sleep:
+            with self.assertRaises(agent.LLMRefused):
+                instance.chat([], [])
+        sleep.assert_not_called()
+        self.assertEqual(instance.llm.chat.completions.create.call_count, 1)
+        # A refusal that names nothing this agent sends is an ordinary failure: wait and retry.
+        instance.llm.chat.completions.create.side_effect = [self.refusal(400, "model not found"), "completion"]
+        with mock.patch.object(agent.time, "sleep") as sleep:
+            self.assertEqual(instance.chat([], []), "completion")
+        sleep.assert_called_once()
 
     def test_public_queries_reject_private_identifiers_and_local_paths(self):
         self.assertIsNotNone(agent.public_query_issue('"/Users/listener/Library/test"'))

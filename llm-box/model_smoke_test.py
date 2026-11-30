@@ -2,11 +2,26 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Verify an OpenAI-compatible endpoint can run a StreamWatch tool cycle."""
 import argparse
+import ipaddress
 import json
 import os
 import sys
 import urllib.error
 import urllib.request
+from urllib.parse import urlparse
+
+
+def endpoint_is_local(url):
+    """True for a model on this machine or a private network. A hosted model is asked differently."""
+    host = (urlparse(url).hostname or "").lower()
+    if not host:
+        return False
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return host == "localhost" or host.endswith(".local") or "." not in host
+    return (address.is_loopback or address.is_private or address.is_link_local
+            or address in ipaddress.ip_network("100.64.0.0/10"))
 
 
 def request_json(url, *, body=None, api_key="", timeout=30):
@@ -15,7 +30,10 @@ def request_json(url, *, body=None, api_key="", timeout=30):
     if body is not None:
         headers["Content-Type"] = "application/json"
         data = json.dumps(body).encode("utf-8")
-    if api_key:
+    if api_key and body is None and (urlparse(url).hostname or "").lower() == "api.anthropic.com":
+        # Anthropic's model list takes the key in its own header; its chat route takes a bearer token.
+        headers.update({"x-api-key": api_key, "anthropic-version": "2023-06-01"})
+    elif api_key:
         headers["Authorization"] = f"Bearer {api_key}"
     request = urllib.request.Request(url, data=data, headers=headers, method="POST" if data else "GET")
     try:
@@ -61,11 +79,16 @@ def run(base_url, model, api_key, timeout, no_think):
             },
         }],
         "tool_choice": "auto",
-        "temperature": 0.2,
         "max_tokens": 512,
     }
-    if no_think:
-        body["chat_template_kwargs"] = {"enable_thinking": False}
+    if endpoint_is_local(base_url):
+        body["temperature"] = 0.2
+        if no_think:
+            body["chat_template_kwargs"] = {"enable_thinking": False}
+    else:
+        # A hosted model may accept only its default sampling settings, does not know the chat-template
+        # option, and may think before it answers, which counts against the token limit.
+        body["max_tokens"] = 2048
 
     response = request_json(
         f"{base_url}/chat/completions",

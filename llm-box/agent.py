@@ -26,6 +26,7 @@ import re
 import socket
 import sqlite3
 import subprocess
+import shutil
 import sys
 import time
 import urllib.request
@@ -37,8 +38,16 @@ from openai import OpenAI
 ENV = os.environ.get
 LLM_BASE_URL = ENV("LLM_BASE_URL", "http://127.0.0.1:11434/v1")
 LLM_API_KEY = ENV("LLM_API_KEY", "ollama")
+# How the agent proves who it is. 'key' sends LLM_API_KEY. 'anthropic-login' asks the Anthropic CLI for
+# the access token of its login ('ant auth login') and renews it as it expires, so no key is stored.
+LLM_AUTH = ENV("LLM_AUTH", "key").strip().lower()
+ANT_BIN = ENV("ANT_BIN", "")
+LOGIN_TOKEN_MAX_AGE = 600.0
 LLM_MODEL = ENV("LLM_MODEL", "qwen3:14b")
 LLM_MAX_TOKENS = int(ENV("LLM_MAX_TOKENS", "4096"))
+# Sampling temperature. Unset: 0.4 for a model on this machine or network, and none for a hosted one,
+# because hosted models increasingly accept only their own default. 'none' sends no temperature.
+LLM_TEMPERATURE = ENV("LLM_TEMPERATURE", "").strip().lower()
 LLM_TIMEOUT = float(ENV("LLM_TIMEOUT", "900"))
 NO_THINK = ENV("NO_THINK", "0") == "1"
 MAC_SSH = ENV("MAC_SSH", "")  # e.g. musicuser@mac-mini.local ; empty = Mac tools disabled
@@ -53,6 +62,9 @@ SEARCH_FALLBACK = ENV("SEARCH_FALLBACK", "none")  # 'ddgs' = fall back to the dd
 SEARCH_MIN_INTERVAL = float(ENV("SEARCH_MIN_INTERVAL", "20"))
 SEARCH_BLOCK_BACKOFF = float(ENV("SEARCH_BLOCK_BACKOFF", "900"))  # first cooldown after a rate limit; doubles, max 2 h
 CYCLE_PAUSE = float(ENV("CYCLE_PAUSE", "30"))
+# What a `log show` result may carry to the model: 'all' of Music's log, or only its 'playback' and audio
+# subsystems. Unset, it follows the endpoint: 'all' for a model on this machine or network, 'playback' otherwise.
+LOG_SCOPE = ENV("LOG_SCOPE", "").strip().lower()
 IDLE_PAUSE = float(ENV("IDLE_PAUSE", "900"))
 MAX_LEAD_ATTEMPTS = int(ENV("MAX_LEAD_ATTEMPTS", "4"))
 MAX_CYCLES = int(ENV("MAX_CYCLES", "0"))  # 0 = run forever
@@ -543,6 +555,119 @@ class KB:
             "SELECT * FROM leads WHERE status='open' ORDER BY priority DESC, attempts ASC, id ASC LIMIT 1").fetchone()
 
 
+def endpoint_is_local(url):
+    """True when the model endpoint is this machine or a private network, so nothing sent to it leaves."""
+    host = (urlparse(url).hostname or "").lower()
+    if not host:
+        return False
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return host == "localhost" or host.endswith(".local") or "." not in host
+    return (address.is_loopback or address.is_private or address.is_link_local
+            or address in ipaddress.ip_network("100.64.0.0/10"))
+
+
+def temperature_setting():
+    if LLM_TEMPERATURE:
+        return None if LLM_TEMPERATURE in ("none", "off", "default") else float(LLM_TEMPERATURE)
+    return 0.4 if endpoint_is_local(LLM_BASE_URL) else None
+
+
+def anthropic_cli():
+    # A service started by launchd or systemd has a short PATH; look where the CLI is usually installed.
+    for path in (ANT_BIN, shutil.which("ant"), "/opt/homebrew/bin/ant", "/usr/local/bin/ant",
+                 os.path.expanduser("~/.local/bin/ant")):
+        if path and os.access(path, os.X_OK):
+            return path
+    return None
+
+
+def login_token():
+    """A current access token from the Anthropic CLI's login. The CLI renews it when it is close to expiry."""
+    binary = anthropic_cli()
+    if not binary:
+        raise LLMRefused("LLM_AUTH=anthropic-login needs the Anthropic CLI ('ant'), which was not found")
+    # A key or token in the environment would be printed in place of the login's.
+    env = {k: v for k, v in os.environ.items() if k not in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")}
+    try:
+        out = subprocess.run([binary, "auth", "print-credentials", "--access-token"],
+                             capture_output=True, text=True, timeout=60, env=env)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise LLMRefused(f"the Anthropic CLI could not be run ({e})") from e
+    token = out.stdout.strip()
+    if out.returncode != 0 or not token or any(c.isspace() for c in token):
+        raise LLMRefused("the Anthropic CLI has no usable login; run 'ant auth login'")
+    return token
+
+
+def account_refusal(status, message):
+    """Why an endpoint will keep refusing this account whatever is sent, or None."""
+    text = str(message).lower()
+    if status in (401, 403):
+        return f"the model endpoint refused the credentials (HTTP {status})"
+    if status == 402 or "credit balance" in text or "insufficient_quota" in text or "billing" in text:
+        return "the provider reports that the account has no credit left"
+    return None
+
+
+def log_scope():
+    return LOG_SCOPE if LOG_SCOPE in ("all", "playback") else ("all" if endpoint_is_local(LLM_BASE_URL) else "playback")
+
+
+# The same record the collector's gate redacts. Repeated here because this process is the last stop before
+# the model, and it may be newer than the gate it talks to.
+TITLE_RE = re.compile(r"(mediaFormatinfo ')(.*?)(' , (?=[A-Za-z]+[,:])|$)", re.S)
+PLAYBACK_SUBSYSTEMS = ("com.apple.coremedia", "com.apple.coreaudio", "com.apple.audio")
+LOG_ENTRY_START = re.compile(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}")
+URL_QUERY = re.compile(r"(https?://[^\s?'\"<>]+)\?[^\s'\"<>]*")
+
+
+def redact_titles(text):
+    if not isinstance(text, str) or "mediaFormatinfo '" not in text:
+        return text
+    return TITLE_RE.sub(lambda m: m.group(1) + "<title>" + m.group(3), text)
+
+
+def scope_log_output(text):
+    """Keeps the playback and audio subsystems of a `log show` result and drops URL query strings.
+    Music also logs store, account and network activity; with a log-privacy profile installed those
+    lines hold account identifiers and addresses, and they are of no use for format research."""
+    kept, withheld, keep = [], 0, False
+    for line in text.splitlines():
+        stripped = line.lstrip()
+        if stripped.startswith("{"):
+            try:
+                keep = (json.loads(stripped).get("subsystem") or "").startswith(PLAYBACK_SUBSYSTEMS)
+            except (json.JSONDecodeError, AttributeError):
+                keep = False
+            withheld += not keep
+        elif LOG_ENTRY_START.match(line):
+            keep = any(f"[{subsystem}" in line for subsystem in PLAYBACK_SUBSYSTEMS)
+            withheld += not keep
+        # Any other line continues the entry above it and shares its fate.
+        if keep:
+            kept.append(line)
+    note = (f"[{withheld} entries from other subsystems withheld because the model endpoint is not local; "
+            "use --style compact or ndjson]") if withheld or not kept else ""
+    return URL_QUERY.sub(r"\1?<query>", "\n".join(kept + [note] if note else kept))
+
+
+def sanitize_gate_result(request, result, scope=None):
+    """Applied to everything the Mac returns before the model sees it."""
+    if not isinstance(result, dict):
+        return result
+    if isinstance(result.get("rows"), list):
+        result["rows"] = [[redact_titles(cell) for cell in row] for row in result["rows"]]
+    if isinstance(result.get("output"), str):
+        output = redact_titles(result["output"])
+        argv = request.get("argv") or []
+        if (scope or log_scope()) == "playback" and argv[:1] == ["log"]:
+            output = scope_log_output(output)
+        result["output"] = output
+    return result
+
+
 class Mac:
     def __init__(self):
         self.enabled = bool(MAC_SSH)
@@ -560,7 +685,7 @@ class Mac:
         if out.returncode != 0 and not out.stdout.strip():
             return {"ok": False, "error": f"ssh failed ({out.returncode}): {out.stderr.strip()[:500]}"}
         try:
-            return json.loads(out.stdout.strip().splitlines()[-1])
+            return sanitize_gate_result(request, json.loads(out.stdout.strip().splitlines()[-1]))
         except (json.JSONDecodeError, IndexError):
             return {"ok": False, "error": f"unexpected gate output: {out.stdout[:500]}"}
 
@@ -708,7 +833,7 @@ class Agent:
     def __init__(self):
         self.kb = KB(AGENT_DB)
         self.mac = Mac()
-        self.llm = OpenAI(base_url=LLM_BASE_URL, api_key=LLM_API_KEY, timeout=LLM_TIMEOUT, max_retries=0)
+        self.connect()
         self.last_search = 0.0
         self.last_github = 0.0
         self.repos = Repos(WATCH_REPOS, REPOS_DIR)
@@ -1303,21 +1428,86 @@ class Agent:
                     replacement = body + marker if marker_size else content[:keep]
                     messages[index]["content"] = replacement
 
+    def _request_options(self):
+        options = getattr(self, "llm_options", None)
+        if options is None:
+            options = self.llm_options = {
+                "token_parameter": "max_tokens", "temperature": temperature_setting(), "no_think": NO_THINK}
+        return options
+
+    def chat_request(self, messages, tools):
+        options = self._request_options()
+        request = dict(model=LLM_MODEL, messages=messages, tools=tools, tool_choice="auto")
+        request[options["token_parameter"]] = LLM_MAX_TOKENS
+        if options["temperature"] is not None:
+            request["temperature"] = options["temperature"]
+        if options["no_think"]:
+            request["extra_body"] = {"chat_template_kwargs": {"enable_thinking": False}}
+        return request
+
+    def adapt_request(self, message):
+        """Model servers differ in the request options they accept. When a server refuses a request
+        and names one of the options this agent sends, stop sending it. Returns True if anything changed."""
+        options, text = self._request_options(), str(message).lower()
+        if "max_completion_tokens" in text and options["token_parameter"] == "max_tokens":
+            options["token_parameter"] = "max_completion_tokens"
+            return True
+        if "chat_template_kwargs" in text and options["no_think"]:
+            options["no_think"] = False
+            return True
+        if "temperature" in text and options["temperature"] is not None:
+            options["temperature"] = None
+            return True
+        return False
+
+    def connect(self):
+        """Builds the model client. With a login in place of a key this is repeated as its tokens expire."""
+        if LLM_AUTH == "anthropic-login":
+            self.llm = OpenAI(base_url=LLM_BASE_URL, api_key=login_token(), timeout=LLM_TIMEOUT, max_retries=0,
+                              default_headers={"anthropic-beta": "oauth-2025-04-20"})
+        else:
+            self.llm = OpenAI(base_url=LLM_BASE_URL, api_key=LLM_API_KEY, timeout=LLM_TIMEOUT, max_retries=0)
+        self.llm_connected = time.time()
+
     def chat(self, messages, tools):
+        renewed = False
         for attempt in range(5):
+            if LLM_AUTH == "anthropic-login" and time.time() - getattr(self, "llm_connected", 0) > LOGIN_TOKEN_MAX_AGE:
+                self.connect()
             try:
-                request = dict(
-                    model=LLM_MODEL, messages=messages, temperature=0.4, max_tokens=LLM_MAX_TOKENS,
-                    tools=tools, tool_choice="auto")
-                if NO_THINK:
-                    request["extra_body"] = {"chat_template_kwargs": {"enable_thinking": False}}
-                return self.llm.chat.completions.create(**request)
+                response = self.llm.chat.completions.create(**self.chat_request(messages, tools))
+                self.count_usage(response)
+                return response
             except Exception as e:
+                status = getattr(e, "status_code", None)
+                if status == 401 and LLM_AUTH == "anthropic-login" and not renewed:
+                    # The token may have expired between renewals. Ask the CLI once more before giving up.
+                    renewed = True
+                    self.connect()
+                    continue
+                refusal = account_refusal(status, e)
+                if refusal:
+                    # Retrying a refused key or an empty account only repeats the refusal.
+                    raise LLMRefused(refusal) from e
+                if status == 400 and self.adapt_request(e):
+                    log.warning("LLM refused a request option (%s); adjusted, retrying now", e)
+                    continue
                 log.warning("LLM call failed (%s); retrying", e)
                 time.sleep(min(30 * 2 ** attempt, 600))
         raise RuntimeError("LLM unavailable")
 
+    def count_usage(self, response):
+        """Adds what the endpoint says a call used to the cycle's total. On a hosted model this is the bill."""
+        usage, spent = getattr(response, "usage", None), getattr(self, "cycle_tokens", None)
+        if usage is None or spent is None:
+            return
+        for index, field in enumerate(("prompt_tokens", "completion_tokens")):
+            value = getattr(usage, field, None)
+            if isinstance(value, int) and not isinstance(value, bool):
+                spent[index] += value
+
     def run_cycle(self, mode, lead, observations):
+        self.cycle_tokens = [0, 0]
         self.cycle_lead_id = lead["id"] if lead else None
         self.cycle_finished, self.cycle_new_leads, self.cycle_findings = None, 0, []
         seen_tool_requests, tool_calls, duplicate_tool_calls = set(), 0, 0
@@ -1395,10 +1585,15 @@ class Agent:
             "duplicate_tool_calls, finish_cycle_called) VALUES(?,?,?,?,?,?,?,?,?)",
             (time.time(), self.cycle_lead_id, mode, steps, summary, int(exhausted), tool_calls,
              duplicate_tool_calls, int(self.cycle_finished is not None)))
+        tokens_in, tokens_out = self.cycle_tokens
+        if tokens_in or tokens_out:
+            self.kb.set("tokens_in", int(self.kb.get("tokens_in", "0")) + tokens_in)
+            self.kb.set("tokens_out", int(self.kb.get("tokens_out", "0")) + tokens_out)
         log.info(
-            "cycle done (%s, lead=%s, steps=%d, tools=%d, duplicates=%d, finish_cycle=%s, new leads=%d): %s",
+            "cycle done (%s, lead=%s, steps=%d, tools=%d, duplicates=%d, finish_cycle=%s, new leads=%d, "
+            "tokens in=%d out=%d): %s",
             mode, self.cycle_lead_id, steps, tool_calls, duplicate_tool_calls,
-            self.cycle_finished is not None, self.cycle_new_leads, summary[:300])
+            self.cycle_finished is not None, self.cycle_new_leads, tokens_in, tokens_out, summary[:300])
         return exhausted
 
     # --------------------------------------------------------------- report
@@ -1409,6 +1604,9 @@ class Agent:
         out.append(f"Cycles: {kb.q('SELECT count(*) FROM cycles')[0][0]} | Findings: "
                    f"{kb.q('SELECT count(*) FROM findings')[0][0]} | Leads: {counts} | Searches: "
                    f"{kb.q('SELECT count(*) FROM searches')[0][0]} | Pages read: {kb.q('SELECT count(*) FROM pages')[0][0]}\n")
+        tokens_in, tokens_out = int(kb.get("tokens_in", "0")), int(kb.get("tokens_out", "0"))
+        if tokens_in or tokens_out:
+            out.append(f"Model tokens used by this knowledge base: {tokens_in:,} in, {tokens_out:,} out.\n")
         out.append("## RateCue scorecard\n\nMusic's decoder report is the reference here; it is Music's own statement, "
                    "not independent ground truth.\n\n" + self.scorecard().replace("\n", "  \n") + "\n")
         out.append(f"## RateCue proposals\n\nDraft issues in `{PROPOSALS_DIR}`; nothing is filed automatically.\n")
@@ -1497,10 +1695,23 @@ class Agent:
             time.sleep(pause)
 
 
+class LLMRefused(RuntimeError):
+    """The model endpoint refused the credentials or the account. A restart cannot fix that."""
+
+
 def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", stream=sys.stdout)
-    log.info("StreamWatch agent: model=%s llm=%s mac=%s db=%s", LLM_MODEL, LLM_BASE_URL, MAC_SSH or "(none)", AGENT_DB)
-    Agent().run()
+    log.info("StreamWatch agent: model=%s llm=%s mac=%s db=%s log scope=%s",
+             LLM_MODEL, LLM_BASE_URL, MAC_SSH or "(none)", AGENT_DB, log_scope())
+    if log_scope() == "all" and not endpoint_is_local(LLM_BASE_URL):
+        log.warning("LOG_SCOPE=all with a model endpoint that is not local: all of Music's log can be sent to it")
+    try:
+        Agent().run()
+    except LLMRefused as e:
+        # The service manager restarts this process. Wait first, so a refused key is not retried every minute.
+        log.error("Stopping: %s. Correct that and restart the agent. Waiting %d s before exit.", e, IDLE_PAUSE)
+        time.sleep(IDLE_PAUSE)
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":
