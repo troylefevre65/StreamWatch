@@ -9,6 +9,12 @@
   <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-0.2.0-informational.svg" alt="Version 0.2.0"></a>
 </p>
 
+<p align="center">
+  <img src="docs/ratecue-developer-mode.png" alt="RateCue's Developer Mode menu showing StreamWatch. The collector is running and the agent is stopped. Below are the model in use, the report's age, and counts of observed tracks, cycles and findings, then commands to start, stop and restart each one. A submenu lists a model on the local network and a hosted one.">
+</p>
+
+<p align="center"><em>StreamWatch has no window of its own. This is its status, and its controls, in RateCue's <a href="https://github.com/troylefevre65/RateCue/blob/main/DEVELOPER-ENGINEER.md#developer-mode">Developer Mode</a>.</em></p>
+
 StreamWatch is an autonomous local-LLM research agent built to improve [RateCue](https://github.com/troylefevre65/RateCue), the macOS menu bar app that shows Apple Music's sample rate and bit depth. It watches Apple Music on a dedicated appliance over long playback sessions. For every track it compares three ways of determining sample rate and bit depth, then researches each disagreement on the appliance, in the RateCue and LosslessSwitcher code, on GitHub and through DuckDuckGo. It writes up what it finds as draft RateCue issues.
 
 See the [StreamWatch charter](CHARTER.md) for the authoritative mission, allowed authority, evidence doctrine, prohibited actions and human approval boundary. The agent's own system prompt implements the research subset of that charter; operations and security documentation describe the deployment boundaries.
