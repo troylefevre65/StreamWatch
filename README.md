@@ -44,55 +44,19 @@ For selecting and switching an OpenAI-compatible model host, use
 
 ## The three-way comparison
 
-For each track start, the `track_formats` view on the Mac puts three answers side by side:
-
-| Columns | Method | Source |
-|---|---|---|
-| `decoder_*` | **RateCue's method.** Music logs `fpfs_StartTrackPlaying` with a per-play lifecycle tag (`<0x…\|I/NDR.01>`) when it starts buffering an item, then `fpfs_ReportAudioPlaybackThroughFigLog … [SampleRate 96000] [BitDepth 24]` for the same lifecycle when the item starts to render. The collector picks the report logged nearest the estimated playback start (observed time − player position), from 3 s before to 8 s after it. Buffering can begin minutes before the boundary, so the lifecycle's start time (`decoder_start_offset_s`, typically −10 to −25 s on a natural track change) does not place the track. A report with a rate and no depth is a lossy rendition. `decoder_competing` counts start/render lifecycles within 3 s of the selected lifecycle's start, including ones that never produced a report. | `lifecycle_events` |
-| `ls_*` | **LosslessSwitcher's method.** The nearest Music `audioCapabilities` lines (`asbdSampleRate`, `sdBitDepth`) within ±20 s. | `format_events` |
-| `ratecue_*` | **What RateCue displayed**, read from the last `menu-status.json` snapshot taken while the track was current: title, publication status, posterior, log-evidence status, detection time. | `ratecue_status` |
-
-A track runs from its estimated start to the next track's. The collector notices a track change up to a poll late, so its own observation time is not the boundary: scoring by it credits the next track's first, still-unknown RateCue snapshot to the track that just ended. An earlier version of the view did that, and reported 194 of 427 plays as `ratecue_unknown` and 6 as `MISMATCH` over two days in which RateCue had never published a wrong lossless depth and had ended 139 of 399 plays without one. Two kinds of row are not plays of their own and are left out: Music showing the previous track with the new position for a moment at a boundary, and one play recorded twice.
-
-`ratecue_vs_decoder` and `ls_vs_decoder` classify every play as `match`, `MISMATCH`, `ratecue_unknown`/`ls_no_depth`, `no_ratecue`/`ls_none` or `no_decoder`. For a lossy rendition, displaying no depth is a `match` and displaying one is a `MISMATCH`. The agent keeps a running scorecard of these classes. Each `MISMATCH`, each unknown depth that had decoder evidence, and each missing decoder report becomes a research lead. The lead names the playback, the lifecycle, the timing and the code file to examine.
+For every track start, StreamWatch puts three answers to "what format is this?" side by side: what Music's decoder reported, which is RateCue's method; what Music's `audioCapabilities` lines said, which is LosslessSwitcher's method; and what the RateCue menu app actually displayed. Each play is classified, and each mismatch, each unknown depth that had decoder evidence and each missing decoder report becomes a research lead.
 
 **The decoder report is Music's own statement, not independent ground truth.** The agent treats it as the reference because it is the most direct evidence available. It is not the bit depth leaving the DAC.
 
-## Best-effort next-track prediction metrics
+The collector also measures how well the next track's format could have been predicted, both from its own playback history and from what Music logs about a queue item before it plays. These are measurements only. A hit is historical evidence, never permission to change audio hardware.
 
-The collector also learns private local playback transitions and a format cache
-from already-resolved tracks. When enough history exists, it predicts one and
-two track starts ahead and records queue sequence confidence, predicted rate and
-depth, the resolved outcome, and the actual format from `track_formats`.
+[The three-way comparison](DEVELOPER-ENGINEER.md#the-three-way-comparison) defines each column and class, and [next-track prediction metrics](DEVELOPER-ENGINEER.md#next-track-prediction-metrics) covers the prediction scoring.
 
-Music also announces formats itself, and the collector scores those announcements without any track
-identity. About a second into a track Music logs the highest eligible lossless variant of the next queue
-item (`queued`); when it starts buffering the item, typically 11–24 seconds before a natural track change,
-it logs the variant it chose (`prebuffered`). `queue_prediction_metrics` compares each with the item's first
-decoder report, per day and stage: hits, misses, items that played lossy, and how long before the report
-the notice was logged. Over the first two days of this deployment the chosen variant matched for all 321
-items that reported; the queued variant was wrong for 2 of 386. On a database that predates the table, the
-collector scores the lines already in `raw_log` once at startup.
+## What the agent does
 
-The deterministic engine is best-effort measurement only. Music does not expose
-an authoritative "Up Next" format API, so the collector cannot claim it knows a
-queued rendition in advance. Persistent IDs remain only in the local collector
-database. The agent receives daily aggregate `prediction_metrics`, without
-playback IDs, exact times or individual queue entries. A hit is historical
-evidence, never permission to change audio hardware.
+The agent works in cycles. It refreshes its local mirrors of the RateCue and LosslessSwitcher code, pulls the new plays and flags the disagreements, picks the highest-priority open lead, and investigates it with its tools for a bounded number of steps: read-only queries on the Mac, the mirrors, GitHub and web search. It records findings and may draft a proposal. When no leads remain it brainstorms new ones, and then idles, still watching for new plays.
 
-## GitHub and git tools
-
-| Tool | What it does | Limits |
-|---|---|---|
-| `repo_grep` | `git grep -E` across local mirrors of `WATCH_REPOS` (default: RateCue and LosslessSwitcher) | none (local) |
-| `repo_history` | `git log` filtered by message (`grep`), code change (`pickaxe`, i.e. `-S`) or path; `show` a commit | none (local) |
-| `github_read` | A file or directory from any public repo (the local mirror for watched repos), or an issue/PR with its comments | 60 requests/h without a token, 5000 with one |
-| `github_search` | GitHub search: `code`, `repositories`, `issues`, `commits`, with qualifiers such as `repo:` and `language:swift` | Code search **requires a token**; about 10 requests/min. The agent waits `GITHUB_MIN_INTERVAL` seconds between calls and backs off on rate limits |
-
-The mirrors live in `/opt/streamwatch/repos` and are refreshed hourly. When RateCue gets new commits, the agent lists them in its brief and opens a lead to check whether they change the observed behaviour. Public searches use pseudonymous `playback_id` values; track names, artists, albums, persistent IDs and device names are not exposed by the default SSH SQL view.
-
-To enable code search, create a [fine-grained token](https://github.com/settings/personal-access-tokens) with **Public repositories (read-only)** access and no other permissions. Put it in `GITHUB_TOKEN=` in `/etc/streamwatch/agent.env` (or the equivalent agent environment in a temporary deployment). Never commit that value.
+[The agent](DEVELOPER-ENGINEER.md#the-agent) has the cycle in detail, the tools and their limits, and the seed leads.
 
 ## RateCue proposals
 
@@ -181,27 +145,6 @@ ollama ps                                 # should show 100% GPU
 
 For a temporary remote model, use `systemctl status streamwatch-agent` and the agent log instead of `ollama ps`. A healthy endpoint alone is insufficient: verify that a request can return a tool call.
 
-## How the agent runs
-
-1. **Sync.** It refreshes the git mirrors (at most hourly) and notes new RateCue commits.
-2. **Observe.** It pulls new rows from `track_formats`, updates the scorecard, and flags `RC_MISMATCH`, `RC_UNKNOWN`, `LS_MISMATCH`, `AMBIGUOUS` (competing lifecycles), `no_format` and `resampled?` (stream rate differs from device rate). Flagged plays and new format/device combinations become leads automatically.
-3. **Investigate.** It picks the highest-priority open lead. The LLM gets a brief: scorecard, new observations, existing proposals, findings so far, searches already run, recently closed leads, and the focus lead. It then works with its tools for up to `MAX_STEPS` steps, recording findings, drafting proposals and spawning follow-up leads.
-4. **Close.** It marks the lead `done` or `dead_end`. A lead still open after 4 attempts is closed automatically.
-5. **Exhaustion.** When no leads remain, it brainstorms new avenues. After 3 brainstorms that produce nothing new, it idles: it keeps watching for new observations and brainstorms again once a day.
-
-A new `agent.db` starts with 9 seed leads, written as questions to verify:
-- decoder lifecycle coverage and timing on this Mac;
-- the cause in RateCue's code of RateCue/decoder disagreements;
-- the open questions in RateCue's `MCP-PLAN.md` (the 9.5 s report delay, the 106 s gap, the unattributed-previous-track hazard);
-- LosslessSwitcher's method and its GitHub issues;
-- other projects that parse these logs;
-- device rate switching and resampling;
-- AAC, Atmos and Hi-Res cases;
-- physical device format;
-- long-session anomalies.
-
-An existing `agent.db` keeps its leads. Delete it, or add leads by hand, to switch to the RateCue focus.
-
 ## Configuration (`/etc/streamwatch/agent.env`)
 
 | Variable | Default | Notes |
@@ -230,6 +173,8 @@ An existing `agent.db` keeps its leads. Delete it, or add leads by hand, to swit
 
 After editing a dedicated-box service: `sudo systemctl restart streamwatch-agent`. Confirm the effective model and host in the first log line after restart; environment files are not re-read until restart.
 
+To enable code search, create a [fine-grained token](https://github.com/settings/personal-access-tokens) with **Public repositories (read-only)** access and no other permissions. Put it in `GITHUB_TOKEN=` in `/etc/streamwatch/agent.env` (or the equivalent agent environment in a temporary deployment). Never commit that value.
+
 ## Caveats
 
 - **The decoder report is not ground truth.** It is what Music says it decoded. Whether the device receives it bit-perfect depends on the device's rate and Core Audio, which the `resampled?` flag and the device seed lead cover.
@@ -251,6 +196,7 @@ See [OPERATIONS.md](OPERATIONS.md) for service smoke tests, troubleshooting, upg
 ## Project guide
 
 - [Charter](CHARTER.md): the mission, what the collector and the agent may and may not do, and the evidence doctrine.
+- [For developers and engineers](DEVELOPER-ENGINEER.md): the collector's loops and database, the comparison view, the SSH gate's protocol and limits, the agent's cycle and tools, and what is kept from leaving the machine.
 - [Operations](OPERATIONS.md): installation checks, smoke tests, service commands and troubleshooting.
 - [Security model](SECURITY.md): trust boundaries, private data, and how to report a vulnerability.
 - [Model selection](MODEL-SELECTION.md): choosing and switching an OpenAI-compatible model host.
