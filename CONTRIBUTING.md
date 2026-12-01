@@ -17,6 +17,8 @@ The checks need Python 3.9 or later and nothing else: no Music subscription, mod
 
 ## Code map
 
+The [developer and engineer guide](DEVELOPER-ENGINEER.md) describes how these parts work and what crosses between them.
+
 | Path | Responsibility |
 | --- | --- |
 | [`mac/collector.py`](mac/collector.py) | The always-on collector: log polling, playback observation, RateCue snapshots, device state, and the comparison views. Standard library only. |
