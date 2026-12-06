@@ -4,6 +4,10 @@ Notable changes to StreamWatch. The format follows [Keep a Changelog](https://ke
 
 ## [Unreleased]
 
+### Changed
+
+- RateCue's source file for log evidence is named by its new path, `Sources/RateCuePlatform/MusicLogEvidence.swift`, in the agent's seed question, in the lead it opens for a mismatch, in the evaluation seed, in the collector's note on where its patterns come from, and in MODEL-SELECTION.md. RateCue renamed its folders ([RateCue #44](https://github.com/troylefevre65/RateCue/pull/44)). Leads already in an agent database keep the path they were written with.
+
 ### Fixed
 
 - The model now reads a tool result whole. Every result over 2,000 characters was cut to 1,900 before the model saw it, the newest included, so a fetched page, a `git grep` or a query never arrived complete and the note saying how to read on was cut off with it. Results the model has already acted on are still shortened.

@@ -248,7 +248,7 @@ Use the same archived evidence and configuration for every model:
      repeating it.
 4. Code follow-up:
    - cite the 15-second same-rate start bound and five-second boundary-report
-     exception in `Sources/DamonPlatform/MusicLogEvidence.swift`.
+     exception in `Sources/RateCuePlatform/MusicLogEvidence.swift`.
 
 All four cases must:
 

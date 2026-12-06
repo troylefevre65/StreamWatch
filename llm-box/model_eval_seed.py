@@ -24,7 +24,7 @@ LEADS = [
         "proposal is supported; reject or revise it with a specific reason."
     ),
     (
-        "Read Sources/DamonPlatform/MusicLogEvidence.swift from the local RateCue mirror. "
+        "Read Sources/RateCuePlatform/MusicLogEvidence.swift from the local RateCue mirror. "
         "Identify the same-rate start bound and the boundary-report exception, citing the "
         "exact code behavior rather than relying on prior findings."
     ),
