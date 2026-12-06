@@ -95,6 +95,10 @@ def validate_log_show(args):
         if not args[i].startswith("-"):
             return False, (f"unexpected argument {args[i]!r} (archives/files are not allowed; options taking a value: "
                            f"{', '.join(sorted(LOG_VALUE_OPTIONS))})")
+        # `--option=value` is one argument, so the checks below, which look for an option and its value
+        # as two, would not see it: a second predicate, a longer window or an archive could ride along.
+        if "=" in args[i]:
+            return False, f"write {args[i].split('=')[0]!r} and its value as two arguments"
         i += 2 if args[i] in LOG_VALUE_OPTIONS else 1
     if "--last" in args:
         if "--start" in args or "--end" in args:

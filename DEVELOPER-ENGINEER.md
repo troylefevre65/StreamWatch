@@ -156,7 +156,7 @@ A query is stopped after 20 seconds and returns at most 200 rows. Titles are red
 
 | Command | Accepted form |
 | --- | --- |
-| `log` | `log show` only, with `--predicate 'process == "Music"'` exactly, and either `--last` of at most 3 hours or `--start` and `--end` at most 3 hours apart. No archive and no file. |
+| `log` | `log show` only, with `--predicate 'process == "Music"'` exactly, and either `--last` of at most 3 hours or `--start` and `--end` at most 3 hours apart. No archive and no file, and no option joined to its value with `=`. |
 | `system_profiler` | `SPAudioDataType -json` only. Five fields of the report are returned: whether a device is the default output, its output channels, sample rate, transport and type. |
 | `sw_vers` | No arguments. |
 | `pmset` | `-g` forms only. |
