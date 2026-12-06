@@ -23,6 +23,7 @@ import logging
 import os
 import random
 import re
+import shlex
 import socket
 import sqlite3
 import subprocess
@@ -705,8 +706,11 @@ def resolve_public_addresses(host):
     addresses = []
     for info in socket.getaddrinfo(host, None, type=socket.SOCK_STREAM):
         address = info[4][0]
-        ip = ipaddress.ip_address(address)
-        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
+        ip = ipaddress.ip_address(address.split("%")[0])
+        # An IPv4 address written as IPv6 is judged as the IPv4 address it reaches.
+        ip = getattr(ip, "ipv4_mapped", None) or ip
+        # is_global also excludes carrier-grade NAT (100.64.0.0/10), where a tailnet's machines live.
+        if not ip.is_global or ip.is_multicast or ip.is_reserved:
             raise ValueError(f"{host} resolved to a non-public address")
         if address not in addresses:
             addresses.append(address)
@@ -808,6 +812,25 @@ def fetch_public_url(url):
     raise ValueError("too many redirects")
 
 
+OBSERVE_BATCH = 200
+
+
+def settled_tracks(rows):
+    """Drops the newest track while it may still be playing. Its row changes until it ends: the decoder
+    report, the audioCapabilities line and RateCue's last display all arrive after the start. A row read
+    before then would be recorded once, unfinished, and never read again. `mac_now` is the Mac's clock."""
+    rows = [dict(row) for row in rows]
+    if rows and len(rows) < OBSERVE_BATCH:
+        newest = rows[-1]
+        now, start = newest.get("mac_now"), newest.get("est_start") or newest.get("started")
+        if now is not None and start is not None \
+                and float(now) < float(start) + float(newest.get("duration") or 600) + 10:
+            rows.pop()
+    for row in rows:
+        row.pop("mac_now", None)
+    return rows
+
+
 def public_query_issue(query):
     text = str(query or "")
     patterns = (
@@ -821,6 +844,13 @@ def public_query_issue(query):
         if re.search(pattern, text):
             return label
     return None
+
+
+def shell_title(title):
+    """The title as one shell word. The model wrote it, perhaps after reading a fetched page, and the
+    command is meant to be pasted: inside single quotes the shell expands nothing. A backtick would end
+    the Markdown code span the command is shown in, and a line break would split the command."""
+    return shlex.quote(" ".join(str(title).replace("`", "'").split()))
 
 
 def html_to_text(html):
@@ -1120,7 +1150,7 @@ class Agent:
                 f"**Files:** {p['files'] or '-'}\n\n## Problem\n\n{p['problem']}\n\n## Proposed change\n\n{p['change']}"
                 f"\n\n## Evidence\n\n{p['evidence']}\n\n---\n_Drafted by the StreamWatch local LLM agent ({LLM_MODEL}) "
                 f"from observations on a macOS appliance running Apple Music; verify before filing. File with:_\n"
-                f"`gh issue create -R {RATECUE_REPO} -t \"{p['title'].replace(chr(34), chr(39))}\" -F {os.path.basename(path)}`\n")
+                f"`gh issue create -R {RATECUE_REPO} -t {shell_title(p['title'])} -F {os.path.basename(path)}`\n")
         os.makedirs(PROPOSALS_DIR, exist_ok=True)
         with open(path, "w", encoding="utf-8") as fh:
             fh.write(body)
@@ -1248,10 +1278,11 @@ class Agent:
             return "Mac not configured; no live observations."
         last = int(self.kb.get("obs_watermark", "0"))
         res = self.mac.call({"op": "sql", "query":
-                             f"SELECT * FROM track_formats WHERE playback_id > {last} ORDER BY playback_id LIMIT 200"})
+                             f"SELECT *, CAST(strftime('%s', 'now') AS REAL) AS mac_now FROM track_formats "
+                             f"WHERE playback_id > {last} ORDER BY playback_id LIMIT {OBSERVE_BATCH}"})
         if not res.get("ok"):
             return f"Could not read observations: {res.get('error')}"
-        cols, rows = res["columns"], [dict(zip(res["columns"], r)) for r in res["rows"]]
+        rows = settled_tracks([dict(zip(res["columns"], r)) for r in res["rows"]])
         prediction_summary = self.observe_predictions()
         if not rows:
             return "No new tracks since last cycle.\n\nBest-effort next-track prediction:\n" + prediction_summary
@@ -1402,7 +1433,10 @@ class Agent:
             return (sum(len(m.get("content") or "") + len(json.dumps(m.get("tool_calls") or "")) for m in messages)
                     + len(json.dumps(tools or "")))
 
-        for message in messages[2:]:
+        # Results the model has not read yet stay whole: they follow the last assistant turn. Older ones
+        # are shortened, since the model has already acted on them.
+        answered = max((i for i, m in enumerate(messages) if m["role"] == "assistant"), default=len(messages))
+        for message in messages[2:answered]:
             if message["role"] == "tool" and len(message.get("content") or "") > 2000:
                 message["content"] = message["content"][:1900] + "\n[trimmed to save context]"
         while size() > CONTEXT_CHAR_BUDGET and len(messages) > 6:

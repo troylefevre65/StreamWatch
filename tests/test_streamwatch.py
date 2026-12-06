@@ -1116,6 +1116,83 @@ class AgentTests(unittest.TestCase):
                 agent.fetch_public_url("https://public.example/start")
         self.assertEqual(opener.calls, 1)
 
+    def test_fetch_guard_refuses_addresses_that_are_not_global(self):
+        def resolves_to(address):
+            family = agent.socket.AF_INET6 if ":" in address else agent.socket.AF_INET
+            return [(family, agent.socket.SOCK_STREAM, 6, "", (address, 0))]
+
+        for address in ("100.64.1.2", "10.0.0.5", "127.0.0.1", "169.254.1.1", "0.0.0.0",
+                        "::1", "::ffff:127.0.0.1", "::ffff:100.64.1.2", "fd7a:115c:a1e0::1", "224.0.0.1"):
+            with mock.patch.object(agent.socket, "getaddrinfo", return_value=resolves_to(address)):
+                with self.assertRaises(ValueError, msg=address):
+                    agent.resolve_public_addresses("host.example")
+        with mock.patch.object(agent.socket, "getaddrinfo", return_value=resolves_to("93.184.216.34")):
+            self.assertEqual(agent.resolve_public_addresses("host.example"), ["93.184.216.34"])
+
+    def test_trim_leaves_unread_tool_results_whole(self):
+        call = {"id": "1", "type": "function", "function": {"name": "fetch_url", "arguments": "{}"}}
+        messages = [
+            {"role": "system", "content": "s"},
+            {"role": "user", "content": "brief"},
+            {"role": "assistant", "content": "", "tool_calls": [dict(call, id="0")]},
+            {"role": "tool", "tool_call_id": "0", "content": "o" * 6000},
+            {"role": "assistant", "content": "", "tool_calls": [call]},
+            {"role": "tool", "tool_call_id": "1", "content": "n" * 6000 + "\n[... call fetch_url with offset=6000]"},
+        ]
+        agent.Agent.__new__(agent.Agent).trim(messages, [])
+        self.assertTrue(messages[3]["content"].endswith("[trimmed to save context]"))
+        self.assertLess(len(messages[3]["content"]), 2000)
+        self.assertTrue(messages[5]["content"].endswith("offset=6000]"))
+
+    def test_observe_leaves_a_track_that_is_still_playing_for_later(self):
+        ended = {"playback_id": 1, "est_start": 1000.0, "duration": 200.0, "mac_now": 1300.0}
+        playing = {"playback_id": 2, "est_start": 1210.0, "duration": 240.0, "mac_now": 1300.0}
+        self.assertEqual(agent.settled_tracks([ended, playing]), [{"playback_id": 1, "est_start": 1000.0, "duration": 200.0}])
+        self.assertEqual(agent.settled_tracks([playing]), [])
+        over = dict(playing, mac_now=1210.0 + 240.0 + 11)
+        self.assertEqual([row["playback_id"] for row in agent.settled_tracks([ended, over])], [1, 2])
+        # A full batch has later tracks behind it, so its last row is not the newest.
+        batch = [dict(playing, playback_id=i) for i in range(agent.OBSERVE_BATCH)]
+        self.assertEqual(len(agent.settled_tracks(batch)), agent.OBSERVE_BATCH)
+
+        with tempfile.TemporaryDirectory() as temp:
+            instance = agent.Agent.__new__(agent.Agent)
+            instance.kb = agent.KB(str(pathlib.Path(temp) / "agent.db"))
+            instance.mac = mock.Mock()
+            instance.mac.enabled = True
+            columns = list(playing)
+            instance.mac.call.return_value = {
+                "ok": True, "columns": columns, "rows": [[row[c] for c in columns] for row in (ended, playing)]}
+            instance.observe_predictions = mock.Mock(return_value="none")
+            self.assertIn("1 new track(s)", instance.observe())
+            self.assertEqual(instance.kb.get("obs_watermark"), "1")
+            self.assertEqual(instance.kb.q("SELECT count(*) FROM observations")[0][0], 1)
+            instance.kb.db.close()
+
+    def test_proposal_command_quotes_the_title_for_the_shell(self):
+        with tempfile.TemporaryDirectory() as temp:
+            instance = agent.Agent.__new__(agent.Agent)
+            instance.kb = agent.KB(str(pathlib.Path(temp) / "agent.db"))
+            instance.cycle_lead_id = None
+            with mock.patch.object(agent, "PROPOSALS_DIR", temp):
+                instance.t_add_proposal('Fix $(touch pwned) `id` "depth"\nnow', "bug", "p", "c", "e")
+            text = next(pathlib.Path(temp).glob("*.md")).read_text()
+            command = next(line for line in text.splitlines() if line.startswith("`gh issue create"))
+            words = agent.shlex.split(command.strip("`"))
+            self.assertEqual(words[:6], ["gh", "issue", "create", "-R", agent.RATECUE_REPO, "-t"])
+            self.assertEqual(words[6], "Fix $(touch pwned) 'id' \"depth\" now")
+            self.assertIn("-t 'Fix $(touch pwned)", command)
+            instance.kb.db.close()
+
+    def test_gate_refuses_log_options_joined_to_their_value(self):
+        base = ["show", "--last", "1m", "--predicate", 'process == "Music"']
+        self.assertEqual(gate.validate_log_show(base), (True, ""))
+        for extra in ('--predicate=eventMessage CONTAINS "x"', "--last=30d", "--archive=/tmp/x.logarchive",
+                      "--arch=/tmp/x.logarchive", "--file=/tmp/x.tracev3"):
+            ok, reason = gate.validate_log_show(base + [extra])
+            self.assertFalse(ok, extra)
+            self.assertIn("two arguments", reason)
+
     def test_http_connection_uses_prevalidated_pinned_address(self):
         sock = mock.Mock()
         with mock.patch.object(agent.socket, "create_connection", return_value=sock) as create:

@@ -2,6 +2,16 @@
 
 Notable changes to StreamWatch. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- The model now reads a tool result whole. Every result over 2,000 characters was cut to 1,900 before the model saw it, the newest included, so a fetched page, a `git grep` or a query never arrived complete and the note saying how to read on was cut off with it. Results the model has already acted on are still shortened.
+- A track that may still be playing is left for the next cycle. Its row was read once, as soon as it appeared, and never again, so the scorecard and the leads could record a track before its decoder report or RateCue's last display.
+- The `gh issue create` command in a proposal draft carries the title as one quoted shell word. The model writes the title, and only double quotes were replaced, so a title holding `$(...)` would have run when the command was pasted.
+- `fetch_url` refuses every address that is not a global one. Carrier-grade NAT addresses (100.64.0.0/10), where a tailnet's machines live, were fetched; an IPv4 address written as IPv6 is now judged as the IPv4 address.
+- The gate refuses a `log show` option joined to its value, as in `--predicate=...`. Its checks look for an option and its value as two arguments and did not see that form.
+
 ## [0.2.0] - 2026-11-29
 
 Works with RateCue 0.2.0 and earlier.
