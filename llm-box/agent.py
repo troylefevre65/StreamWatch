@@ -92,7 +92,7 @@ SEED_LEADS = [
         "competing lifecycles occur (decoder_competing > 1)?"),
     (5, "Where does RateCue's displayed depth disagree with, or stay unknown despite, the decoder report "
         "(ratecue_vs_decoder in track_formats)? For each pattern, what in RateCue's selector "
-        "(Sources/DamonPlatform/MusicLogEvidence.swift) explains it, and what change would fix it?"),
+        "(Sources/RateCuePlatform/MusicLogEvidence.swift) explains it, and what change would fix it?"),
     (5, "RateCue's MCP-PLAN.md lists open questions: why the decoder record is logged ~9.5 s after starting from a "
         "stopped player; why one track had no eligible decoder record for 106 s; and the hazard when the previous "
         "track was never attributed. What do this Mac's lifecycle_events and raw_log show for such cases?"),
@@ -1317,7 +1317,7 @@ class Agent:
                 self.kb.add_lead(
                     f"RateCue displayed '{r.get('ratecue_title')}' (publication {r.get('ratecue_publication')}, log "
                     f"status {r.get('ratecue_log_status')}) for {track}, but {decoder}. Why did RateCue's selector "
-                    f"disagree, and what change in Sources/DamonPlatform/MusicLogEvidence.swift would prevent it?",
+                    f"disagree, and what change in Sources/RateCuePlatform/MusicLogEvidence.swift would prevent it?",
                     "RateCue vs decoder mismatch observed", 5, force=True)
             if "RC_UNKNOWN" in flags and self.kb.get(f"rc_unknown:{today}") is None:
                 self.kb.set(f"rc_unknown:{today}", r["playback_id"])

@@ -419,7 +419,7 @@ class FormatParser:
     """Turns unified-log lines into (table, row) pairs.
 
     Decoder lifecycle patterns follow RateCue (github.com/troylefevre65/RateCue,
-    Sources/DamonPlatform/MusicLogEvidence.swift); the audioCapabilities / ALAC / AudioQueue patterns come from
+    Sources/RateCuePlatform/MusicLogEvidence.swift); the audioCapabilities / ALAC / AudioQueue patterns come from
     LosslessSwitcher (github.com/vincentneo/LosslessSwitcher, Quality/CMPlayerStuff.swift)."""
 
     MUSIC_SR = re.compile(r"asbdSampleRate\s*=\s*([\d.]+)\s*kHz")
