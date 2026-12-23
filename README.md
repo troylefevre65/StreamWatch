@@ -6,7 +6,7 @@
   <a href="https://github.com/troylefevre65/StreamWatch/actions/workflows/check.yml"><img src="https://github.com/troylefevre65/StreamWatch/actions/workflows/check.yml/badge.svg" alt="checks"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--only-blue.svg" alt="License: GPL-3.0-only"></a>
   <img src="https://img.shields.io/badge/python-3.9%2B-lightgrey.svg" alt="Python 3.9 or later">
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-0.2.0-informational.svg" alt="Version 0.2.0"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-0.2.1-informational.svg" alt="Version 0.2.1"></a>
 </p>
 
 <p align="center">

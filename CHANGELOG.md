@@ -4,6 +4,10 @@ Notable changes to StreamWatch. The format follows [Keep a Changelog](https://ke
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-23
+
+For this release the tests were run, and a build of RateCue made one change after 0.9.2 was asked the commands the gate lets through: `--version`, `menu-status`, `log-format` and `decoder-status`. It answered each, with Music stopped. The collector and the agent were not run again for it.
+
 ### Changed
 
 - RateCue's source file for log evidence is named by its new path, `Sources/RateCuePlatform/MusicLogEvidence.swift`, in the agent's seed question, in the lead it opens for a mismatch, in the evaluation seed, in the collector's note on where its patterns come from, and in MODEL-SELECTION.md. RateCue renamed its folders ([RateCue #44](https://github.com/troylefevre65/RateCue/pull/44)). Leads already in an agent database keep the path they were written with.
@@ -52,5 +56,6 @@ Works with RateCue 0.2.0 and earlier.
 
 First public release: the collector, the read-only SSH gate, the research agent, the three-way comparison, and best-effort sequence prediction metrics.
 
+[0.2.1]: https://github.com/troylefevre65/StreamWatch/releases/tag/v0.2.1
 [0.2.0]: https://github.com/troylefevre65/StreamWatch/releases/tag/v0.2.0
 [0.1.0]: https://github.com/troylefevre65/StreamWatch/commits/df856e0
