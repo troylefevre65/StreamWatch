@@ -91,8 +91,8 @@ SEED_LEADS = [
         "long after the lifecycle start does it arrive (start from stopped vs. skip vs. gapless), and how often do "
         "competing lifecycles occur (decoder_competing > 1)?"),
     (5, "Where does RateCue's displayed depth disagree with, or stay unknown despite, the decoder report "
-        "(ratecue_vs_decoder in track_formats)? For each pattern, what in RateCue's selector "
-        "(Sources/RateCuePlatform/MusicLogEvidence.swift) explains it, and what change would fix it?"),
+        "(ratecue_vs_decoder in track_formats)? For each pattern, what in RateCue's lifecycle "
+        "tracker (Sources/RateCuePlatform/DecoderLifecycle.swift) explains it, and what change would fix it?"),
     (5, "RateCue's MCP-PLAN.md lists open questions: why the decoder record is logged ~9.5 s after starting from a "
         "stopped player; why one track had no eligible decoder record for 106 s; and the hazard when the previous "
         "track was never attributed. What do this Mac's lifecycle_events and raw_log show for such cases?"),
@@ -173,9 +173,10 @@ Evidence sources:
 
 Log evidence (verify on this Mac):
 - RateCue's method: Music lines '<0x...|I/XXX.01>: fpfs_StartTrackPlaying' start a decoder lifecycle; the same lifecycle's
-  'fpfs_ReportAudioPlaybackThroughFigLog ... [SampleRate 96000] [BitDepth 24]' reports its format. RateCue selects the
-  lifecycle whose start is nearest the playback start, withholds depth when competing lifecycles within 3 s disagree, and
-  falls back to 'AudioGroup audio-alac-stereo-<rate>-<depth>'.
+  'fpfs_ReportAudioPlaybackThroughFigLog ... [SampleRate 96000] [BitDepth 24]' reports its format. RateCue takes the
+  lifecycle whose first report is within 3 s of the estimated track start, withholds depth unless the nearest one beats a
+  differing competitor by 0.75 s (Sources/RateCuePlatform/DecoderLifecycle.swift), and its log-format command also reads
+  'AudioGroup audio-alac-stereo-<rate>-<depth>'.
 - LosslessSwitcher's method: 'audioCapabilities:' lines with 'asbdSampleRate = 44.1 kHz' and 'sdBitDepth = 24 bit'.
 - The decoder report is Music's own statement, not independent ground truth; say so when it matters.
 
@@ -209,7 +210,7 @@ TOOLS = [
         "--start/--end 'YYYY-MM-DD HH:MM:SS' <=3h apart, with the exact predicate 'process == \"Music\"' "
         "[--style compact|json] [--info] [--debug]; "
         "'system_profiler SPAudioDataType -json' (identity fields are removed); 'sw_vers'; 'pmset -g'; "
-        "'ratecue menu-status|log-format|--version|first-track-trace export'. "
+        "'ratecue menu-status|log-format|decoder-status|--version|first-track-trace export'. "
         "Example: [\"log\",\"show\",\"--last\",\"10m\",\"--predicate\",\"process == \\\"Music\\\"\",\"--style\",\"compact\"]. "
         "Output is truncated at 20000 chars."),
      "parameters": {"type": "object", "properties": {"argv": {"type": "array", "items": {"type": "string"}}},
@@ -1317,14 +1318,14 @@ class Agent:
                 self.kb.add_lead(
                     f"RateCue displayed '{r.get('ratecue_title')}' (publication {r.get('ratecue_publication')}, log "
                     f"status {r.get('ratecue_log_status')}) for {track}, but {decoder}. Why did RateCue's selector "
-                    f"disagree, and what change in Sources/RateCuePlatform/MusicLogEvidence.swift would prevent it?",
+                    f"disagree, and what change in Sources/RateCuePlatform/DecoderLifecycle.swift would prevent it?",
                     "RateCue vs decoder mismatch observed", 5, force=True)
             if "RC_UNKNOWN" in flags and self.kb.get(f"rc_unknown:{today}") is None:
                 self.kb.set(f"rc_unknown:{today}", r["playback_id"])
                 self.kb.add_lead(
                     f"RateCue left bit depth unknown ('{r.get('ratecue_title')}', log status "
                     f"{r.get('ratecue_log_status')}) for {track}, although {decoder}. What stopped RateCue from using "
-                    f"that report (timing window, ambiguity, ledger, retries), and is a fix safe?",
+                    f"that report (timing window, ambiguity, retries), and is a fix safe?",
                     "RateCue unknown despite decoder evidence", 4, force=True)
             if "LS_MISMATCH" in flags and self.kb.get(f"ls_mismatch:{dec_bd}|{r.get('ls_bit_depth')}") is None:
                 self.kb.set(f"ls_mismatch:{dec_bd}|{r.get('ls_bit_depth')}", r["playback_id"])

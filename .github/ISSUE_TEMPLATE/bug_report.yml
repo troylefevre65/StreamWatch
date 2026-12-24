@@ -30,6 +30,6 @@ body:
     id: versions
     attributes:
       label: macOS, StreamWatch revision and RateCue version
-      placeholder: macOS 15.5, StreamWatch 0.2.1 (abc1234), RateCue 0.9.2
+      placeholder: macOS 15.5, StreamWatch 0.2.1 (abc1234), RateCue 0.9.4
     validations:
       required: true
