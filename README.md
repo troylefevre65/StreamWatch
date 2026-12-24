@@ -115,7 +115,7 @@ The proposals and the scorecard appear at the top of `report.md`.
 
 ## 2. Collection appliance
 
-1. Install RateCue (build it, or copy `RateCue.app` to `/Applications`). Start it and turn on **Monitor Apple Music**. RateCue then keeps `~/Library/Application Support/RateCue/menu-status.json` up to date, and the collector records every change.
+1. Install RateCue: its release download, which is signed and notarized from 0.9.4, or a build of your own copied to `/Applications`. Start it and turn on **Monitor Apple Music**. RateCue then keeps `~/Library/Application Support/RateCue/menu-status.json` up to date, and the collector records every change.
 2. Copy the `mac/` folder over. If `python3` isn't available yet, run `xcode-select --install`.
 3. Run the installer with the key that `provision.sh` printed. It also links the RateCue CLI to `~/streamwatch/ratecue`; set `RATECUE_BIN=/path/to/ratecue` if the CLI is somewhere unusual.
    ```bash
@@ -133,7 +133,7 @@ The agent's key is locked to `readonly_gate.py` (`command=...,restrict` in `auth
 - run read-only SQL against the collector database; SQLite authorization blocks track names, artists, albums, persistent IDs and raw JSON snapshots, including aliases;
 - run `log show` for the exact Music-process predicate (with `--last` up to 3 h, or `--start`/`--end` up to 3 h apart; no archives or files);
 - run `system_profiler SPAudioDataType -json` (with identity-bearing fields removed), `pmset -g` and `sw_vers`;
-- run these RateCue CLI commands: `menu-status`, `log-format`, `decoder-status`, `--version` and `first-track-trace export`.
+- run these RateCue CLI commands: `menu-status`, `log-format`, `decoder-status`, `--version`, `version`, `--help` and `first-track-trace export`. The last answers only from a RateCue that was started with `RATECUE_FIRST_TRACK_TRACE=1`.
 
 It cannot get a shell, write files, inspect arbitrary preference domains, change RateCue settings, or control Music. Reinstalling with the same public key replaces any older unrestricted entry with the forced read-only command.
 
@@ -157,7 +157,7 @@ For a temporary remote model, use `systemctl status streamwatch-agent` and the a
 |---|---|---|
 | `LLM_BASE_URL` | `http://127.0.0.1:11434/v1` | Ollama by default; may point to a firewall-restricted OpenAI-compatible host |
 | `LLM_API_KEY` | `ollama` | Dummy for local Ollama; keep a real key only in the service environment |
-| `LLM_MODEL` | operator-selected | Any local model with reliable structured tool calling |
+| `LLM_MODEL` | `qwen3:14b` | The operator's choice: any local model with reliable structured tool calling. The default is what `provision.sh` pulls |
 | `LLM_MAX_TOKENS` | `4096` | Maximum completion; lower values shorten slow thinking models |
 | `LLM_TIMEOUT` | `900` | Per-model-call timeout in seconds |
 | `NO_THINK` | `0` | `1` sends `chat_template_kwargs.enable_thinking=false` (and a prompt fallback): faster, shallower cycles |
@@ -166,7 +166,7 @@ For a temporary remote model, use `systemctl status streamwatch-agent` and the a
 | `MAX_STEPS` | `12` | Tool steps per cycle |
 | `MAX_LEAD_ATTEMPTS` | `4` | Attempts before an unanswered lead is auto-closed |
 | `MAX_CYCLES` | `0` | Zero runs forever; a positive value is useful for bounded smoke tests |
-| `CONTEXT_CHAR_BUDGET` | `32000` | About 9K tokens of messages; the 14 tool schemas add about 2K. Raise both together with `OLLAMA_CONTEXT_LENGTH` |
+| `CONTEXT_CHAR_BUDGET` | `32000` | About 9K tokens, with the 14 tool schemas counted inside it. Raise it together with `OLLAMA_CONTEXT_LENGTH` |
 | `GITHUB_TOKEN` | empty | Fine-grained, public read-only. Needed for code search |
 | `RATECUE_REPO` | `troylefevre65/RateCue` | Target of proposals |
 | `WATCH_REPOS` | RateCue, `vincentneo/LosslessSwitcher` | Comma-separated repos mirrored for `repo_grep`/`repo_history` |
@@ -184,7 +184,7 @@ To enable code search, create a [fine-grained token](https://github.com/settings
 ## Caveats
 
 - **The decoder report is not ground truth.** It is what Music says it decoded. Whether the device receives it bit-perfect depends on the device's rate and Core Audio, which the `resampled?` flag and the device seed lead cover.
-- **The view mirrors RateCue's selector only approximately.** It uses nearest lifecycle, a ±30 s window and the 3 s ambiguity margin. It does not reproduce RateCue's retries, ledger or rate-change rules. A `MISMATCH` is a lead to investigate, not proof of a RateCue bug. The agent is told to check the code before proposing a change.
+- **The view mirrors RateCue's selector only approximately.** It takes the decoder report nearest a track's start, from 3 s before it to 8 s after. It does not reproduce RateCue's lifecycle tracker: the 0.75 s by which the nearest lifecycle must beat a differing one, its retries or its rate-change rules. A `MISMATCH` is a lead to investigate, not proof of a RateCue bug. The agent is told to check the code before proposing a change.
 - **RateCue's snapshot is sampled once per second** and recorded only when it changes. A snapshot older than RateCue's five-second contract is stale. `ratecue_*` is the state in effect one second before the next track started.
 - **Apple can change these log formats in any macOS release.** `raw_log` keeps matching Music log messages from StreamWatch's bounded audio-format predicate for 30 days, so changes can be investigated after the fact. It is not a copy of the entire Music log.
 - **DuckDuckGo rate-limits automated queries.** The block is IP-wide. The agent treats it as a cooldown and works on Mac-side and repository evidence in the meantime. If it stays blocked for long periods, set `SEARCH_FALLBACK=ddgs`.

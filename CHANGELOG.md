@@ -4,6 +4,15 @@ Notable changes to StreamWatch. The format follows [Keep a Changelog](https://ke
 
 ## [Unreleased]
 
+### Changed
+
+- The agent is told how RateCue now takes a decoder report: the lifecycle whose first report is within 3 seconds of the estimated track start, with depth withheld unless the nearest one beats a differing competitor by 0.75 seconds. It was told of a selector RateCue removed in its 0.2.0, with a 3-second margin between competitors and a ledger. The seed question and the lead opened for a mismatch name `Sources/RateCuePlatform/DecoderLifecycle.swift`, where that logic is, in place of `MusicLogEvidence.swift`, which holds the reader and its patterns.
+- The agent is told that the gate lets `ratecue decoder-status` through, which it has since 0.2.0. The command was left out of what the model is offered.
+
+### Fixed
+
+- The documents say what the code does: the view takes the decoder report from 3 seconds before a track's start to 8 after, where the README had a window of 30 seconds either way; a new knowledge base has ten seed leads; only tool results the model has already acted on are shortened; a snapshot writes a row only when a field the collector reads has changed; `LLM_MODEL` has a default; the gate's list in the README has `version` and `--help`; and `RateCue developer model` has `check` and `edit`. The bug report's example names RateCue 0.9.4, whose download is signed and notarized.
+
 ## [0.2.1] - 2026-12-23
 
 For this release the tests were run, and a build of RateCue made one change after 0.9.2 was asked the commands the gate lets through: `--version`, `menu-status`, `log-format` and `decoder-status`. It answered each, with Music stopped. The collector and the agent were not run again for it.

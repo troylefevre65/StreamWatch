@@ -64,7 +64,7 @@ process == "Music" AND (
 
 A matching message is kept in `raw_log` only when it also matches a keep-list of audio-format terms. It is cut to 4,000 characters and its title is redacted first.
 
-**The RateCue snapshot.** The file is read only when its modification time changes, and a file larger than 64 KiB is ignored. A row is written when anything other than the snapshot's own timestamp differs from the last row. When the file is more than five seconds old, one row with the publication status `stale` marks RateCue as not running.
+**The RateCue snapshot.** The file is read only when its modification time changes, and a file larger than 64 KiB is ignored. A row is written when a field the collector reads, other than the snapshot's own timestamp, differs from the last row. A change only in a field it does not read, such as the device's rate or the next track's format, writes no row. When the file is more than five seconds old, one row with the publication status `stale` marks RateCue as not running.
 
 **Titles.** Music logs a track's title inside its `mediaFormatinfo` record. macOS writes `<private>` there unless a log-privacy profile is installed. It is the only track metadata in the records StreamWatch reads, and the collector replaces it with `<title>` before storing the line.
 
@@ -174,7 +174,8 @@ The gate cannot give a shell, write a file, read an arbitrary preference domain,
 4. **Close.** It marks the lead `done` or `dead_end`. A lead still open after 4 attempts is closed automatically.
 5. **Exhaustion.** When no leads remain, it brainstorms new avenues. After 3 brainstorms that produce nothing new, it idles: it keeps watching for new observations and brainstorms again once a day.
 
-A new `agent.db` starts with 9 seed leads, written as questions to verify:
+A new `agent.db` starts with 10 seed leads, written as questions to verify:
+- how well the next-track format predictor does, from `prediction_metrics`, which is also added again at every start;
 - decoder lifecycle coverage and timing on this Mac;
 - the cause in RateCue's code of RateCue/decoder disagreements;
 - the open questions in RateCue's `MCP-PLAN.md` (the 9.5 s report delay, the 106 s gap, the unattributed-previous-track hazard);
@@ -191,7 +192,7 @@ An existing `agent.db` keeps its leads. Delete it, or add leads by hand, to swit
 
 - **The conversation is rebuilt every cycle** from the agent's database: the system prompt, then a brief with the scorecard, new observations, existing proposals, findings so far, searches already run, recently closed leads and the focus lead. Nothing is carried over in the model's context, which is why the agent can run for weeks.
 - **Steps.** The model gets up to `MAX_STEPS` tool steps (12 by default). Then the research tools are withdrawn for two wrap-up steps, in which it can only record findings, add or update leads, add a proposal and finish.
-- **Context budget.** Before each model call, a tool result longer than 2,000 characters is cut, and while the conversation is over `CONTEXT_CHAR_BUDGET` (32,000 characters by default) the oldest exchanges are dropped.
+- **Context budget.** Before each model call, a tool result the model has already acted on, which is one from before its last turn, is cut when it is longer than 2,000 characters, and while the conversation is over `CONTEXT_CHAR_BUDGET` (32,000 characters by default) the oldest exchanges are dropped.
 - **Stalls.** A reply with no tool call gets one reminder, and a second one ends the cycle. A reply that hits the output limit before any tool call is asked for a shorter turn. `<think>` blocks are removed from replies.
 - **Bookkeeping.** Each cycle is recorded with its steps, tool calls, repeated tool calls and whether the model finished on its own. A lead still open after `MAX_LEAD_ATTEMPTS` (4) is closed as a dead end.
 

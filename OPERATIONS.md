@@ -111,9 +111,9 @@ powershell -NoProfile -ExecutionPolicy Bypass `
 
 The startup script is idempotent. Loopback requires an authenticated tunnel for
 remote clients; a LAN bind requires a firewall rule limited to the agent host.
-Never expose an unauthenticated model endpoint to all local-network clients. It waits for the verified
-the operator-selected alias and refuses to replace a different model that is
-already using port 8080. Its logs are in
+Never expose an unauthenticated model endpoint to all local-network clients. The script waits until the
+host serves the operator-selected alias, and refuses to replace a different model that is
+already using the port, 8080 unless `-Port` gives another. Its logs are in
 `$env:TEMP\streamwatch-model-host`. To stop the host, identify the exact
 `llama-server.exe` PID and stop only that PID; the HTTP API does not expose a
 shutdown route.
