@@ -2,7 +2,9 @@
 
 Notable changes to StreamWatch. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.4.0] - 2026-12-25
+
+The agent copes with a model that is away, and an update no longer leaves the collector stopped. The 67 tests pass, and one Mac with macOS 27.3.1 has had all of it in use since Dec 25, 2026: the agent since 11:44 AM, the installer and the gate since 1:22 PM. **Not seen: an agent that stopped itself after the full 4 hours, and a dedicated box with the new service file.** No camera, microphone or DAC has been used with the sensors yet.
 
 On a dedicated box, run `provision.sh` again with this update: the service file has a new line, without which systemd starts an agent again that has stopped itself. On a Mac, run `mac/install.sh` again, which installs the new gate. An agent that runs on the Mac needs the new `agent.py` and a restart as well.
 
@@ -18,13 +20,13 @@ On a dedicated box, run `provision.sh` again with this update: the service file 
 
 ### Fixed
 
-- **A new connection to the model no longer waits 75 seconds on an address where nothing answers.** The name of the model's host can lead to several addresses, which are tried in turn, and the agent allowed each one as long as it allows an answer. macOS gives up after 75 seconds. Seen on Dec 25, 2026 with a Windows PC by its `.local` name, which gives an IPv6 address first, while the model server answers on IPv4: 2,979 of 17,552 answers over five days had taken 75 seconds or more. `LLM_CONNECT_TIMEOUT` now allows each address 2 seconds.
+- **A new connection to the model no longer waits 75 seconds on an address where nothing answers.** The name of the model's host can lead to several addresses, which are tried in turn, and the agent allowed each one as long as it allows an answer. macOS gives up after 75 seconds. Seen on Dec 25, 2026 with a Windows PC by its `.local` name, which gives an IPv6 address first, while the model server answers on IPv4: 2,979 of 17,552 answers over five days had taken 75 seconds or more. `LLM_CONNECT_TIMEOUT` now allows each address 2 seconds. On that Mac the time from the end of a cycle to the next one's first tool call went from 120 to 142 seconds down to 44 to 76: the agent finished 7 cycles in the 32 minutes before the change and 25 in the 69 minutes after it.
 - **A lead is counted as attempted only once the model has answered.** A lead still open after `MAX_LEAD_ATTEMPTS` is closed as a dead end, and every run without a model counted as an attempt. On the same Mac four open leads had 16 attempts and not one cycle. Counts already in an agent database stay as they are.
 - **An update no longer leaves the collector stopped.** launchd answers a stop while the old program is still ending, and refuses to start it again before it is gone. `mac/install.sh` did not wait for that. On Dec 25, 2026 an update to 0.3.0 ended with `Bootstrap failed: 5: Input/output error`, and nothing was recorded until the script was run again. It now waits until launchd has let go of the old collector, and so does `mac/install-sensors.sh` for the sensors. If macOS still does not start one, the script says that it is not running. The commands in MODEL-SELECTION.md that restart the agent wait as well.
 - **The agent can ask for RateCue's version again.** `mac/install.sh` links the RateCue CLI to `~/streamwatch/ratecue`, and the gate started RateCue through that link. RateCue up to 0.10.0 does not find its own app then, so `--version` and `version` ended with `The app bundle is missing CFBundleName.` The other commands the gate lets through were answered. On one Mac the agent had asked for the version 11 times from Dec 6 to 16, 2026, and spent a whole cycle on the error. The gate now starts RateCue by its real path.
 - For developers: the check of the shell scripts reads each of them. `bash -n` with several names reads only the first, so GitHub's check had never read the Mac's.
 
-These three were found or checked on a Mac with macOS 27.3.1. The two installers are tested with a stand-in for `launchctl` that lets a service go only after a moment. On Dec 25, 2026 `mac/install.sh` was run once over a collector at work. The old one was still there at the first look, the new one was started about 0.2 seconds later, and the next playback event was recorded 22 seconds after the last one before the run. Not seen: a collector that takes a second or longer to end, and the sensors' installer over sensors at work.
+The last three were found or checked on a Mac with macOS 27.3.1. The two installers are tested with a stand-in for `launchctl` that lets a service go only after a moment. On Dec 25, 2026 `mac/install.sh` was run once over a collector at work. The old one was still there at the first look, the new one was started about 0.2 seconds later, and the next playback event was recorded 22 seconds after the last one before the run. Not seen: a collector that takes a second or longer to end, and the sensors' installer over sensors at work.
 
 ## [0.3.0] - 2026-12-25
 
@@ -95,6 +97,7 @@ Works with RateCue 0.2.0 and earlier.
 
 First public release: the collector, the read-only SSH gate, the research agent, the three-way comparison, and best-effort sequence prediction metrics.
 
+[0.4.0]: https://github.com/troylefevre65/StreamWatch/releases/tag/v0.4.0
 [0.3.0]: https://github.com/troylefevre65/StreamWatch/releases/tag/v0.3.0
 [0.2.1]: https://github.com/troylefevre65/StreamWatch/releases/tag/v0.2.1
 [0.2.0]: https://github.com/troylefevre65/StreamWatch/releases/tag/v0.2.0
