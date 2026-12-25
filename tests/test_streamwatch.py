@@ -1,11 +1,15 @@
 # SPDX-License-Identifier: GPL-3.0-only
 import importlib.util
 import json
+import os
 import pathlib
+import plistlib
+import shutil
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import types
 import unittest
 from email.message import Message
@@ -740,6 +744,166 @@ class GateTests(unittest.TestCase):
                 gate.DB_PATH = old
 
 
+class DACCheckTests(unittest.TestCase):
+    """What the optional sensors record, and what becomes of it. None of these needs a camera or a microphone."""
+
+    @unittest.skipUnless(shutil.which("swiftc"), "needs a Swift compiler")
+    def test_the_rule_holds(self):
+        with tempfile.TemporaryDirectory() as temp:
+            program = str(pathlib.Path(temp) / "sensor-rule-tests")
+            subprocess.run(["swiftc", str(ROOT / "mac/sensors/SensorRule.swift"),
+                            str(ROOT / "tests/SensorRuleTests.swift"), "-o", program], check=True)
+            result = subprocess.run([program], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_checks_cross_the_gate_and_name_no_device(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = str(pathlib.Path(temp) / "streamwatch.db")
+            store = collector.Store(path)
+            store.insert("dac_checks", ts=100.0, previous_rate_hz=44100.0, rate_hz=96000.0,
+                         outcome="transition_verified", light_rate_hz=96000.0, light_confidence=0.98,
+                         light_delay_s=0.4, click_offset_s=-0.1)
+            store.conn.close()
+            with mock.patch.object(gate, "DB_PATH", path):
+                result = gate.run_sql("SELECT * FROM dac_checks")
+            self.assertTrue(result["ok"], result.get("error"))
+            # A column added later has to be looked at here: nothing in the table may say which device it was.
+            self.assertEqual(result["columns"], [
+                "id", "ts", "previous_rate_hz", "rate_hz", "outcome", "light_rate_hz", "light_confidence",
+                "light_delay_s", "click_offset_s"])
+            self.assertEqual(result["rows"], [(1, 100.0, 44100.0, 96000.0, "transition_verified", 96000.0, 0.98, 0.4, -0.1)])
+
+    def test_lights_that_contradict_core_audio_open_one_lead(self):
+        with tempfile.TemporaryDirectory() as temp:
+            instance = agent.Agent.__new__(agent.Agent)
+            instance.kb = agent.KB(str(pathlib.Path(temp) / "agent.db"))
+            instance.mac = mock.Mock()
+
+            def leads():
+                return [row["question"] for row in instance.kb.q(
+                    "SELECT question FROM leads WHERE rationale LIKE 'DAC lights%'")]
+
+            instance.mac.call.return_value = {"ok": False, "error": "sqlite: no such table: dac_checks"}
+            self.assertEqual(instance.observe_dac_checks(), "")
+            columns = ["outcome", "rate_hz", "light_rate_hz", "checks", "latest"]
+            instance.mac.call.return_value = {"ok": True, "columns": columns, "rows": []}
+            self.assertEqual(instance.observe_dac_checks(), "")
+            instance.mac.call.return_value = {"ok": True, "columns": columns, "rows": [
+                ["dac_rate_confirmed", 96000.0, 96000.0, 3, 100.0], ["dac_rate_confirmed", 44100.0, 44100.0, 2, 90.0],
+                ["incomplete", 88200.0, None, 1, 80.0]]}
+            self.assertIn("dac_rate_confirmed 5, incomplete 1", instance.observe_dac_checks())
+            self.assertEqual(leads(), [])
+            instance.mac.call.return_value["rows"].append(["failed", 96000.0, 44100.0, 1, 110.0])
+            for _ in range(2):
+                self.assertIn("failed 1", instance.observe_dac_checks())
+            self.assertEqual(len(leads()), 1)
+            self.assertIn("96000 Hz", leads()[0])
+            self.assertIn("44100 Hz", leads()[0])
+
+            checks = instance.mac.call.return_value
+            instance.mac.enabled = True
+            instance.mac.call.side_effect = lambda request: (
+                checks if "dac_checks" in request["query"] else {"ok": True, "columns": [], "rows": []})
+            self.assertIn("failed 1", instance.observe())
+            instance.kb.db.close()
+
+
+@unittest.skipUnless(sys.platform == "darwin" and shutil.which("swiftc"), "needs macOS and a Swift compiler")
+class SensorProgramTests(unittest.TestCase):
+    """Builds the sensor program with its installer. The profile's DAC does not exist, so macOS is never asked for the
+    camera or the microphone."""
+
+    PROFILE = {"deviceUID": "no such DAC", "microphone": {
+        "deviceID": "no such microphone", "minimumPeak": 0.2, "minimumCrestFactor": 6, "maximumLatency": 0.5}}
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.home = pathlib.Path(temp.name)
+        self.dest = self.home / "streamwatch"
+        self.app = self.dest / "StreamWatchSensors.app"
+        self.agent = self.home / "Library/LaunchAgents/com.streamwatch.sensors.plist"
+        self.profile = self.home / "dac.json"
+        self.profile.write_text(json.dumps(self.PROFILE))
+        # Stands in for launchctl, so that nothing is loaded into the session the tests run in.
+        self.calls = self.home / "launchctl.log"
+        stand_in = self.home / "bin/launchctl"
+        stand_in.parent.mkdir()
+        stand_in.write_text(f'#!/bin/sh\necho "$1" >> "{self.calls}"\n')
+        stand_in.chmod(0o755)
+
+    def install(self, argument):
+        return subprocess.run(
+            ["bash", str(ROOT / "mac/install-sensors.sh"), str(argument)], capture_output=True, text=True,
+            env={"HOME": str(self.home), "PATH": f"{self.home / 'bin'}:/usr/bin:/bin"})
+
+    def test_installer_checks_the_profile_installs_and_removes(self):
+        refused = self.install(self.profile)
+        self.assertEqual(refused.returncode, 1, refused.stderr)
+        self.assertIn("install.sh first", refused.stdout)
+        store = collector.Store(str(self.dest / "streamwatch.db"))
+
+        self.profile.write_text(json.dumps({**self.PROFILE, "microphone": None}))
+        refused = self.install(self.profile)
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn("neither a camera nor a microphone", refused.stderr)
+        self.assertFalse(self.app.exists() or self.agent.exists() or self.calls.exists())
+
+        self.profile.write_text(json.dumps(self.PROFILE))
+        installed = self.install(self.profile)
+        self.assertEqual(installed.returncode, 0, installed.stdout + installed.stderr)
+        self.assertEqual(self.calls.read_text().split(), ["bootout", "bootstrap"])
+        info = plistlib.loads((self.app / "Contents/Info.plist").read_bytes())
+        self.assertTrue(info["NSCameraUsageDescription"] and info["NSMicrophoneUsageDescription"])
+        self.assertEqual(subprocess.run(["codesign", "--verify", "--strict", str(self.app)]).returncode, 0)
+        kept = self.dest / "sensors.json"
+        self.assertEqual(kept.stat().st_mode & 0o777, 0o600)
+        command = plistlib.loads(self.agent.read_bytes())["ProgramArguments"]
+        self.assertEqual(command, [str(self.app / "Contents/MacOS/streamwatch-sensors"), "watch", str(kept),
+                                   str(self.dest / "streamwatch.db")])
+
+        # What launchd would run, for as long as it takes to write its first message to the collector's database.
+        running = subprocess.Popen(command, stderr=subprocess.DEVNULL)
+        try:
+            deadline = time.time() + 20
+            said = []
+            while not said and time.time() < deadline:
+                time.sleep(0.2)
+                said = store.conn.execute("SELECT component, message FROM collector_health").fetchall()
+            self.assertIsNone(running.poll())
+        finally:
+            running.terminate()
+            running.wait()
+        self.assertEqual(said, [("sensors", "the profile's DAC is not connected")])
+        store.conn.close()
+
+        self.assertEqual(self.install("remove").returncode, 0)
+        self.assertFalse(self.app.exists() or self.agent.exists())
+        self.assertTrue(kept.exists())
+
+    def test_a_result_is_written_as_the_table_names_it(self):
+        store = collector.Store(str(self.dest / "streamwatch.db"))
+        program = self.home / "main.swift"
+        program.write_text("""
+            import Foundation
+            let store = try Store(path: CommandLine.arguments[1])
+            let check = DACCheck(previousRate: 44_100, rate: 96_000, changedAt: uptime() - 3)
+            let light = LightReading(at: check.changedAt + 0.4, rate: 96_000, confidence: 0.98)
+            store.record(check.result(lights: [light], clicks: [check.changedAt - 0.1], maximumLatency: 0.5))
+            store.record(check.result(lights: [], clicks: [], maximumLatency: nil))
+            Thread.sleep(forTimeInterval: 0.5)
+        """)
+        subprocess.run(["swiftc", str(ROOT / "mac/sensors/SensorRule.swift"), str(ROOT / "mac/sensors/SensorWatch.swift"),
+                        str(program), "-o", str(self.home / "program")], check=True)
+        subprocess.run([str(self.home / "program"), str(self.dest / "streamwatch.db")], check=True)
+        rows = store.conn.execute("SELECT * FROM dac_checks ORDER BY id").fetchall()
+        store.conn.close()
+        self.assertAlmostEqual(rows[0][1], time.time() - 3, delta=5)
+        self.assertEqual([row[2:] for row in rows], [
+            (44100.0, 96000.0, "transition_verified", 96000.0, 0.98, 0.4, -0.1),
+            (44100.0, 96000.0, "incomplete", None, None, None, None)])
+
+
 class AgentTests(unittest.TestCase):
     def test_model_evaluation_seeder_clones_and_prioritizes_fixed_leads(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -1164,6 +1328,7 @@ class AgentTests(unittest.TestCase):
             instance.mac.call.return_value = {
                 "ok": True, "columns": columns, "rows": [[row[c] for c in columns] for row in (ended, playing)]}
             instance.observe_predictions = mock.Mock(return_value="none")
+            instance.observe_dac_checks = mock.Mock(return_value="")
             self.assertIn("1 new track(s)", instance.observe())
             self.assertEqual(instance.kb.get("obs_watermark"), "1")
             self.assertEqual(instance.kb.q("SELECT count(*) FROM observations")[0][0], 1)

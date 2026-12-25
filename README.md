@@ -29,7 +29,8 @@ mac/collector.py  (LaunchAgent, always on)     llm-box/agent.py  (systemd, alway
   osascript  -> playback_events                  focus lead -> LLM + tools:
   system_profiler -> device_state                  ddg_search, fetch_url (DuckDuckGo)
   RateCue menu-status.json -> ratecue_status       github_search, github_read (GitHub API)
-  -> ~/streamwatch/streamwatch.db                  repo_grep, repo_history (local git)
+  DAC sensors (optional) -> dac_checks             repo_grep, repo_history (local git)
+  -> ~/streamwatch/streamwatch.db
 mac/readonly_gate.py  <── SSH (forced cmd) ────    query_playback_db, run_mac_command
   read-only SQL + allowlisted diagnostics          add_finding / add_lead / update_lead
   (incl. read-only `ratecue` CLI commands)         add_proposal -> proposals/*.md
@@ -137,6 +138,19 @@ The agent's key is locked to `readonly_gate.py` (`command=...,restrict` in `auth
 
 It cannot get a shell, write files, inspect arbitrary preference domains, change RateCue settings, or control Music. Reinstalling with the same public key replaces any older unrestricted entry with the forced read-only command.
 
+### Optional: watch the DAC itself
+
+Core Audio's sample rate is what the Mac has set. Many DACs show with a light of their own which rate they have locked to, and click a relay when it changes. With a camera pointed at those lights, and a microphone near the relay if you like, StreamWatch checks each change of the DAC's rate against what the DAC did. This came from RateCue, and has not been tried on a real DAC yet.
+
+It needs a profile of your DAC: where in the camera's picture each light is, and what a click of the relay sounds like. [The DAC sensors](DEVELOPER-ENGINEER.md#the-dac-sensors) describes it.
+
+```bash
+./install-sensors.sh devices        # the identifiers to put in the profile
+./install-sensors.sh my-dac.json    # checks the profile, installs the sensors and starts them
+```
+
+macOS then asks to let **StreamWatch Sensors** use the camera and the microphone. No picture and no sound is saved.
+
 ## 3. Start the agent
 
 ```bash
@@ -190,12 +204,13 @@ To enable code search, create a [fine-grained token](https://github.com/settings
 - **DuckDuckGo rate-limits automated queries.** The block is IP-wide. The agent treats it as a cooldown and works on Mac-side and repository evidence in the meantime. If it stays blocked for long periods, set `SEARCH_FALLBACK=ddgs`.
 - **`device_state` is polled every 10 seconds**, so short rate changes can be missed. Track comparisons only accept a sample from at most 30 seconds before the play (or five seconds after).
 - **The SSH gate intentionally omits track and device identities.** The local collector database retains raw Music metadata for an operator, but the default agent-facing view uses `playback_id` and transport only.
+- **The DAC sensors are untried.** Their rule and their reading of a picture and a sound are tested with made-up input. No camera, microphone or DAC has been used with them, and nobody has made a DAC's profile yet.
 - **Fetched pages are untrusted evidence, not agent instructions.** Redirects are rechecked and private/loopback targets are refused.
 - **Model findings and confidence labels are hypotheses.** The LLM decides which tool calls to make and which confidence word to store, so repeated queries, weak attribution and unsupported high-confidence wording can occur. The deterministic observations, scorecard and cited source evidence remain the review basis; proposals require human verification.
 
 ## Validation
 
-Run `python3 -m unittest discover -s tests -v` after a change. The tests cover repeated-track detection, report association, competing lifecycle starts, stale device state, SQL privacy authorization, the agent-readable `track_formats` view, log/CLI allowlists, forced-key replacement, redirect checks, external-query redaction and transcript trimming. GitHub Actions runs these tests plus Python and shell syntax validation. Python dependencies are pinned in `llm-box/requirements.txt`.
+Run `python3 -m unittest discover -s tests -v` after a change. The tests cover repeated-track detection, report association, competing lifecycle starts, stale device state, SQL privacy authorization, the agent-readable `track_formats` view, log/CLI allowlists, forced-key replacement, the DAC sensors' rule, redirect checks, external-query redaction and transcript trimming. GitHub Actions runs these tests plus Python and shell syntax validation. Python dependencies are pinned in `llm-box/requirements.txt`.
 
 See [OPERATIONS.md](OPERATIONS.md) for service smoke tests, troubleshooting, upgrades and a 72-hour evidence capture, and [SECURITY.md](SECURITY.md) for trust boundaries and reporting.
 
@@ -213,6 +228,6 @@ See [OPERATIONS.md](OPERATIONS.md) for service smoke tests, troubleshooting, upg
 
 Copyright © 2026 the StreamWatch contributors. StreamWatch is free software, licensed under the [GNU General Public License, version 3 only](LICENSE) (`GPL-3.0-only`), and comes with no warranty. Every source file carries an SPDX identifier.
 
-StreamWatch observes [RateCue](https://github.com/troylefevre65/RateCue) and follows its decoder-lifecycle patterns. Its comparison with the log-reading method follows the patterns of [LosslessSwitcher](https://github.com/vincentneo/LosslessSwitcher), by **Vincent Neo and the LosslessSwitcher contributors**. See [NOTICE](NOTICE) for the full attribution and the licenses of the Python packages the agent installs.
+StreamWatch observes [RateCue](https://github.com/troylefevre65/RateCue) and follows its decoder-lifecycle patterns. Its DAC sensors came from RateCue. Its comparison with the log-reading method follows the patterns of [LosslessSwitcher](https://github.com/vincentneo/LosslessSwitcher), by **Vincent Neo and the LosslessSwitcher contributors**. See [NOTICE](NOTICE) for the full attribution and the licenses of the Python packages the agent installs.
 
 StreamWatch is not affiliated with or endorsed by Apple, GitHub, DuckDuckGo or the LosslessSwitcher project. Apple Music is a trademark of Apple Inc.

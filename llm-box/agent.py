@@ -138,6 +138,11 @@ PLAYBACK_SCHEMA = """Playback database on the Mac (query with query_playback_db,
   'coremedia.AudioQueue' 2 | 'music.audioCapabilities' 1), priority, sample_rate_hz, bit_depth, codec_hint, raw_message, lifecycle
 - device_state: id, ts, sample_rate_hz, transport, output_channels
   (row written whenever the default output device or its rate changes)
+- dac_checks: id, ts, previous_rate_hz, rate_hz (what Core Audio reported), outcome ('dac_rate_confirmed' |
+  'transition_verified' = also a relay click | 'failed' = the DAC's lights ended on light_rate_hz | 'incomplete' |
+  'superseded'), light_rate_hz, light_confidence, light_delay_s, click_offset_s. One row per change of the DAC's rate,
+  empty unless the optional camera and microphone are installed. It says what rate the DAC locked to, never the
+  source's format or bit depth.
 - prediction_metrics (VIEW, aggregate only): metric_date, horizon (1|2), prediction_count, pending_count,
   sequence_hits, sequence_misses, rate_hits, rate_misses, depth_hits, depth_misses,
   mean_sequence_confidence, mean_observed_after_s. No track ID, exact time or per-play row is exposed.
@@ -1273,6 +1278,28 @@ class Agent:
                 self.kb.set(key, time.time())
         return f"{len(rows)} daily prediction metric row(s):\n" + "\n".join(lines[-20:])
 
+    def observe_dac_checks(self):
+        """Counts what the DAC's own lights and relay showed, and opens one lead for each way they contradicted Core Audio."""
+        res = self.mac.call({"op": "sql", "query":
+                             "SELECT outcome, rate_hz, light_rate_hz, count(*) AS checks, max(ts) AS latest "
+                             "FROM dac_checks GROUP BY outcome, rate_hz, light_rate_hz"})
+        if not res.get("ok") or not res["rows"]:
+            return ""  # no sensors, or a collector that predates them
+        counts = {}
+        for row in res["rows"]:
+            check = dict(zip(res["columns"], row))
+            counts[check["outcome"]] = counts.get(check["outcome"], 0) + check["checks"]
+            key = f"dac_failed:{check['rate_hz']}|{check['light_rate_hz']}"
+            if check["outcome"] == "failed" and self.kb.get(key) is None:
+                self.kb.set(key, check["latest"])
+                self.kb.add_lead(
+                    f"Core Audio reported {check['rate_hz']:g} Hz for the DAC while the DAC's own lights showed "
+                    f"{check['light_rate_hz']:g} Hz two seconds later (dac_checks, latest at unix time "
+                    f"{check['latest']:.0f}). Did the DAC not follow, did it follow late, or is the sensor profile wrong?",
+                    "DAC lights contradict Core Audio's rate", 4, force=True)
+        return "\n\nWhat the DAC itself showed at its changes of rate: " + ", ".join(
+            f"{outcome} {n}" for outcome, n in sorted(counts.items()))
+
     def observe(self):
         """Pull new track_formats rows, flag anomalies, and create leads for novel situations."""
         if not self.mac.enabled:
@@ -1284,7 +1311,7 @@ class Agent:
         if not res.get("ok"):
             return f"Could not read observations: {res.get('error')}"
         rows = settled_tracks([dict(zip(res["columns"], r)) for r in res["rows"]])
-        prediction_summary = self.observe_predictions()
+        prediction_summary = self.observe_predictions() + self.observe_dac_checks()
         if not rows:
             return "No new tracks since last cycle.\n\nBest-effort next-track prediction:\n" + prediction_summary
         lines, missing = [], 0

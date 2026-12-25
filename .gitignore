@@ -5,6 +5,7 @@ __pycache__/
 *.db-wal
 *.db-shm
 *.log
+sensors.json
 .venv/
 agent.env
 .env

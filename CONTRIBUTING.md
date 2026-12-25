@@ -1,6 +1,6 @@
 # Contributing to StreamWatch
 
-The checks need Python 3.9 or later and nothing else: no Music subscription, model server, SSH access or audio hardware.
+The checks need Python 3.9 or later: no Music subscription, model server, SSH access or audio hardware. The DAC sensors' tests also need a Swift compiler, and are skipped without one.
 
 1. Create a topic branch: `git switch -c your-topic`.
 2. Add a focused test in [`tests/test_streamwatch.py`](tests/test_streamwatch.py) when you change parsing, the comparison views, the gate, or the agent's tools. Use a captured log line as the fixture when you add or change a pattern.
@@ -8,11 +8,11 @@ The checks need Python 3.9 or later and nothing else: no Music subscription, mod
 
    ```sh
    python3 -m compileall -q llm-box mac tests
-   bash -n llm-box/provision.sh mac/install.sh mac/authorize-key.sh
+   bash -n llm-box/provision.sh mac/install.sh mac/install-sensors.sh mac/authorize-key.sh
    python3 -m unittest discover -s tests -v
    ```
 
-   The agent's tests stub the `openai` package when it is not installed. The [workflow](.github/workflows/check.yml) runs the same commands on every push and pull request.
+   The agent's tests stub the `openai` package when it is not installed. The [workflow](.github/workflows/check.yml) runs the same commands on every push and pull request. It runs on Ubuntu, where the sensors' rule is tested and the program around it cannot be built, so run them on a Mac after a change in `mac/sensors`.
 4. Share the change with its purpose, the test results, and anything you could not exercise on a live system.
 
 ## Code map
@@ -23,8 +23,9 @@ The [developer and engineer guide](DEVELOPER-ENGINEER.md) describes how these pa
 | --- | --- |
 | [`mac/collector.py`](mac/collector.py) | The always-on collector: log polling, playback observation, RateCue snapshots, device state, and the comparison views. Standard library only. |
 | [`mac/readonly_gate.py`](mac/readonly_gate.py) | The forced SSH command: read-only SQL with private columns denied, and an allowlist of diagnostics. |
+| [`mac/sensors/`](mac/sensors) | The optional DAC sensors, in Swift: the rule in `SensorRule.swift`, the camera, microphone, Core Audio and database around it in `SensorWatch.swift`. |
 | [`llm-box/agent.py`](llm-box/agent.py) | The research agent: observation, leads, tools, findings, and proposal drafts. |
-| [`mac/install.sh`](mac/install.sh), [`llm-box/provision.sh`](llm-box/provision.sh) | Installation on the Mac and on the model host. |
+| [`mac/install.sh`](mac/install.sh), [`mac/install-sensors.sh`](mac/install-sensors.sh), [`llm-box/provision.sh`](llm-box/provision.sh) | Installation on the Mac, of the optional sensors, and on the model host. |
 | [`tests/`](tests) | Unit tests for all of the above. |
 
 ## Boundaries that changes must keep
@@ -33,7 +34,8 @@ Read the [charter](CHARTER.md) and the [security model](SECURITY.md) first. In s
 
 - StreamWatch observes. Nothing in it may control playback, write audio hardware, or set RateCue or Music preferences.
 - Track titles, artists, albums, persistent IDs, device names and raw snapshots stay in the local database. Anything the agent can read through the gate, and anything sent to a model, GitHub or a search engine, must be free of them. A new table, view or column needs a gate test.
-- A log record, a RateCue snapshot and a device row each describe one thing. Do not present any of them, or a prediction, as ground truth.
+- The camera and the microphone belong to the optional sensors alone. No picture and no sound may be stored or sent.
+- A log record, a RateCue snapshot, a device row and a DAC check each describe one thing. Do not present any of them, or a prediction, as ground truth.
 - The agent drafts proposals. It does not file issues, open pull requests, or deploy code.
 
 ## Reporting

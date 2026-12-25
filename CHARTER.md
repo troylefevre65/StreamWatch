@@ -23,6 +23,7 @@ The collector shall:
 
 - remain independent of model availability;
 - observe Music playback, Music's bounded audio-format log evidence, RateCue snapshots and output-device state;
+- where the operator has installed the optional sensors, observe the DAC's own lights and relay, and keep neither pictures nor sound;
 - preserve timing and provenance needed to reconstruct each comparison;
 - detect repeated playback, position rollback, resume and track transitions;
 - measure best-effort one- and two-track sequence/format predictions while keeping persistent IDs local;

@@ -13,7 +13,9 @@ Source:  https://github.com/troylefevre65/StreamWatch
 Related work and attribution
 
 RateCue is the macOS menu bar app that StreamWatch observes and researches.
-The collector's decoder-lifecycle patterns follow RateCue's parser.
+The collector's decoder-lifecycle patterns follow RateCue's parser. The
+optional DAC sensors (mac/sensors) are code taken from RateCue, which carried
+them as hardware verification up to 0.9.5.
 
 Project:  https://github.com/troylefevre65/RateCue
 License:  GPL-3.0-only

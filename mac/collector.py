@@ -10,6 +10,7 @@ Continuously records, into one SQLite database:
   * ratecue_status   - what the RateCue menu app displayed (its menu-status.json snapshot), when it is running
   * device_state     - the default output device and its nominal sample rate
   * raw_log          - audio-related unified-log lines kept for later analysis by the agent
+The optional sensor program (sensors/, installed by install-sensors.sh) adds dac_checks. Its table is made here.
 
 Standard library only (Python 3.9+, macOS's /usr/bin/python3). Runs as a LaunchAgent in the user's session.
 """
@@ -138,6 +139,20 @@ CREATE TABLE IF NOT EXISTS device_state(
   id INTEGER PRIMARY KEY, ts REAL NOT NULL, name TEXT, sample_rate_hz REAL, transport TEXT,
   output_channels INTEGER, raw_json TEXT);
 CREATE INDEX IF NOT EXISTS device_state_ts ON device_state(ts);
+
+-- What the DAC itself showed when its rate changed, one row per change, from the optional sensor program: a camera on
+-- the DAC's lights and a microphone for its relay. rate_hz is the rate Core Audio reported. outcome:
+--   dac_rate_confirmed   the lights came to that rate within 2 s
+--   transition_verified  and the relay clicked with the change
+--   failed               the lights ended on another rate (light_rate_hz)
+--   incomplete           the lights gave no reading that counts
+--   superseded           the rate changed again before the lights had shown this one
+-- light_delay_s and click_offset_s are seconds after the change; a click before it is negative. A row says what rate
+-- the DAC locked to. It says nothing of the source's format, the bit depth or the samples.
+CREATE TABLE IF NOT EXISTS dac_checks(
+  id INTEGER PRIMARY KEY, ts REAL NOT NULL, previous_rate_hz REAL, rate_hz REAL NOT NULL, outcome TEXT NOT NULL,
+  light_rate_hz REAL, light_confidence REAL, light_delay_s REAL, click_offset_s REAL);
+CREATE INDEX IF NOT EXISTS dac_checks_ts ON dac_checks(ts);
 
 CREATE TABLE IF NOT EXISTS collector_health(ts REAL NOT NULL, component TEXT, message TEXT);
 

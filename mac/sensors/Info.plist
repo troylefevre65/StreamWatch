@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleIdentifier</key><string>com.streamwatch.sensors</string>
+  <key>CFBundleName</key><string>StreamWatch Sensors</string>
+  <key>CFBundleExecutable</key><string>streamwatch-sensors</string>
+  <key>CFBundleVersion</key><string>1</string>
+  <key>LSMinimumSystemVersion</key><string>15.0</string>
+  <key>LSUIElement</key><true/>
+  <key>NSCameraUsageDescription</key>
+  <string>StreamWatch reads the lights on your DAC to check the rate it is locked to. It does not save video.</string>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>StreamWatch listens for the click of your DAC's relay. It does not save audio.</string>
+</dict>
+</plist>

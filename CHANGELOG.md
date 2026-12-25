@@ -4,6 +4,10 @@ Notable changes to StreamWatch. The format follows [Keep a Changelog](https://ke
 
 ## [Unreleased]
 
+### Added
+
+- **Optional DAC sensors.** A camera pointed at a DAC's lights, and a microphone near its relay, check each change of the DAC's rate against what the DAC itself showed. They came from RateCue, where no build could use them: RateCue shipped no DAC's profile, and still had to carry the camera and microphone entitlements ([RateCue #34](https://github.com/troylefevre65/RateCue/issues/34)). `mac/install-sensors.sh` builds the program on the Mac and installs it with a profile; a plain `mac/install.sh` never mentions a camera. Each change is one row in the new table `dac_checks`, which names no device. The agent counts the rows, and opens a lead when the lights contradict Core Audio. No picture and no sound is saved. The rule, the reading of a picture and of a sound, and the installer are tested with made-up input. No camera, microphone or DAC has been used with it.
+
 ### Changed
 
 - The agent is told how RateCue now takes a decoder report: the lifecycle whose first report is within 3 seconds of the estimated track start, with depth withheld unless the nearest one beats a differing competitor by 0.75 seconds. It was told of a selector RateCue removed in its 0.2.0, with a 3-second margin between competitors and a ledger. The seed question and the lead opened for a mismatch name `Sources/RateCuePlatform/DecoderLifecycle.swift`, where that logic is, in place of `MusicLogEvidence.swift`, which holds the reader and its patterns.
