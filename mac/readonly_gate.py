@@ -156,7 +156,9 @@ def resolve_binary(name):
     for path in OPTIONAL_BINARIES.get(name, []):
         path = os.path.expanduser(path)
         if os.path.exists(path):
-            return path
+            # RateCue reads its version from the app it lies in. Up to 0.10.0 it looks for that app where it was
+            # started from, so through install.sh's link --version ends with an error. The real path does for every version.
+            return os.path.realpath(path)
     return shutil.which(name) if name != "ratecue" else None
 
 

@@ -294,11 +294,11 @@ The checks need Python 3.9 or later: no Music subscription, model server, SSH ac
 
 ```sh
 python3 -m compileall -q llm-box mac tests
-bash -n llm-box/provision.sh mac/install.sh mac/install-sensors.sh mac/authorize-key.sh
+for script in llm-box/*.sh mac/*.sh; do bash -n "$script"; done
 python3 -m unittest discover -s tests -v
 ```
 
-[`tests/test_streamwatch.py`](tests/test_streamwatch.py) covers repeated-track detection, report association, competing lifecycle starts, stale device state, SQL privacy authorization, the agent-readable `track_formats` view, the log and CLI allowlists, forced-key replacement, redirect checks, external-query redaction and transcript trimming. The agent's tests stub the `openai` package when it is not installed.
+[`tests/test_streamwatch.py`](tests/test_streamwatch.py) covers repeated-track detection, report association, competing lifecycle starts, stale device state, SQL privacy authorization, the agent-readable `track_formats` view, the log and CLI allowlists, the start of RateCue by its real path, forced-key replacement, both installers on the Mac with a stand-in for `launchctl`, redirect checks, external-query redaction and transcript trimming. The agent's tests stub the `openai` package when it is not installed.
 
 [`tests/SensorRuleTests.swift`](tests/SensorRuleTests.swift) tests the sensors' rule with made-up pictures, sounds and readings, on macOS and on Ubuntu. On a Mac the suite also builds the sensors with their installer in a temporary home folder, with a stand-in for `launchctl` and a profile for a DAC that does not exist, so macOS is not asked for the camera or the microphone.
 

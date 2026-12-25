@@ -216,10 +216,12 @@ PROPOSALS_DIR=/Users/<mac-user>/streamwatch/model-eval/candidate-proposals
 
 Keep `MAC_SSH`, `MAC_SSH_KEY`, repository configuration and search limits
 unchanged. Four cycles let the model attempt each seeded focus lead. Changes to
-the environment take effect only after restarting the LaunchAgent:
+the environment take effect only after restarting the LaunchAgent. launchd starts
+it again only once the old one is gone, so the second line waits for that:
 
 ```bash
 launchctl bootout "gui/$(id -u)/com.streamwatch.agent" 2>/dev/null || true
+while launchctl print "gui/$(id -u)/com.streamwatch.agent" >/dev/null 2>&1; do sleep 0.2; done
 launchctl bootstrap "gui/$(id -u)" \
   "$HOME/Library/LaunchAgents/com.streamwatch.agent.plist"
 tail -80 ~/streamwatch/agent.out.log

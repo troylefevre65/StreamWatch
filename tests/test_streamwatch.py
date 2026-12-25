@@ -809,6 +809,90 @@ class DACCheckTests(unittest.TestCase):
             instance.kb.db.close()
 
 
+def stand_in_launchctl(home):
+    """Stands in for launchctl, so that nothing is loaded into the session the tests run in. As with launchd, a service
+    that was told to go is still found for a moment, and cannot be started again before it is gone. In the folder it
+    returns, `loaded` is there while the service is, and `calls` has what was asked but for the looks."""
+    folder = home / "bin"
+    folder.mkdir()
+    program = folder / "launchctl"
+    program.write_text("""#!/bin/sh
+cd "$(dirname "$0")" || exit 1
+case "$1" in
+  print)
+    [ -e loaded ] || exit 113
+    if [ -e leaving ]; then
+      echo >> leaving
+      [ "$(wc -l < leaving)" -lt 3 ] || rm leaving loaded
+    fi ;;
+  bootout)
+    echo bootout >> calls
+    [ -e loaded ] || exit 3
+    : > leaving ;;
+  bootstrap)
+    echo bootstrap >> calls
+    if [ -e loaded ] || [ -e refuses ]; then echo "Bootstrap failed: 5: Input/output error" >&2; exit 5; fi
+    : > loaded ;;
+esac
+""")
+    program.chmod(0o755)
+    return folder
+
+
+class InstallerTests(unittest.TestCase):
+    """Runs the collector's installer in a home folder of its own, with stand-ins for launchctl and RateCue."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.home = pathlib.Path(temp.name)
+        self.launchd = stand_in_launchctl(self.home)
+        # As RateCue up to 0.10.0, which finds its version only when it is started from inside its app.
+        self.ratecue = self.home / "Apps/RateCue.app/Contents/MacOS/RateCue"
+        self.ratecue.parent.mkdir(parents=True)
+        self.ratecue.write_text("""#!/bin/sh
+case "$0" in
+  *.app/Contents/MacOS/RateCue) echo "RateCue 0.10.0 (build 34)" ;;
+  *) echo "The app bundle is missing CFBundleName." >&2; exit 1 ;;
+esac
+""")
+        self.ratecue.chmod(0o755)
+
+    def install(self):
+        return subprocess.run(
+            ["bash", str(ROOT / "mac/install.sh")], capture_output=True, text=True,
+            env={"HOME": str(self.home), "PATH": f"{self.launchd}:/usr/bin:/bin", "RATECUE_BIN": str(self.ratecue)})
+
+    def test_an_update_starts_the_collector_once_the_old_one_is_gone(self):
+        (self.launchd / "loaded").touch()
+        installed = self.install()
+        self.assertEqual(installed.returncode, 0, installed.stdout + installed.stderr)
+        self.assertIn("Collector installed and started", installed.stdout)
+        self.assertEqual((self.launchd / "calls").read_text().split(), ["bootout", "bootstrap"])
+        self.assertTrue((self.launchd / "loaded").exists())
+        agent_file = self.home / "Library/LaunchAgents/com.streamwatch.collector.plist"
+        self.assertEqual(plistlib.loads(agent_file.read_bytes())["ProgramArguments"],
+                         ["/usr/bin/python3", str(self.home / "streamwatch/collector.py")])
+
+    def test_the_installer_says_when_the_collector_was_not_started(self):
+        (self.launchd / "refuses").touch()
+        installed = self.install()
+        self.assertEqual(installed.returncode, 1)
+        self.assertIn("com.streamwatch.collector, and it is not running now", installed.stdout)
+        self.assertNotIn("installed and started", installed.stdout)
+
+    def test_the_gate_starts_ratecue_by_its_own_path_and_not_by_the_link(self):
+        installed = self.install()
+        self.assertEqual(installed.returncode, 0, installed.stdout + installed.stderr)
+        link = self.home / "streamwatch/ratecue"
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(subprocess.run([str(link), "--version"], capture_output=True).returncode, 1)
+        with mock.patch.dict(os.environ, {"HOME": str(self.home)}):
+            answer = gate.run_cmd(["ratecue", "--version"])
+        self.assertTrue(answer["ok"], answer)
+        self.assertEqual(answer["output"], "RateCue 0.10.0 (build 34)\n")
+
+
 @unittest.skipUnless(sys.platform == "darwin" and shutil.which("swiftc"), "needs macOS and a Swift compiler")
 class SensorProgramTests(unittest.TestCase):
     """Builds the sensor program with its installer. The profile's DAC does not exist, so macOS is never asked for the
@@ -826,17 +910,13 @@ class SensorProgramTests(unittest.TestCase):
         self.agent = self.home / "Library/LaunchAgents/com.streamwatch.sensors.plist"
         self.profile = self.home / "dac.json"
         self.profile.write_text(json.dumps(self.PROFILE))
-        # Stands in for launchctl, so that nothing is loaded into the session the tests run in.
-        self.calls = self.home / "launchctl.log"
-        stand_in = self.home / "bin/launchctl"
-        stand_in.parent.mkdir()
-        stand_in.write_text(f'#!/bin/sh\necho "$1" >> "{self.calls}"\n')
-        stand_in.chmod(0o755)
+        self.launchd = stand_in_launchctl(self.home)
+        self.calls = self.launchd / "calls"
 
     def install(self, argument):
         return subprocess.run(
             ["bash", str(ROOT / "mac/install-sensors.sh"), str(argument)], capture_output=True, text=True,
-            env={"HOME": str(self.home), "PATH": f"{self.home / 'bin'}:/usr/bin:/bin"})
+            env={"HOME": str(self.home), "PATH": f"{self.launchd}:/usr/bin:/bin"})
 
     def test_installer_checks_the_profile_installs_and_removes(self):
         refused = self.install(self.profile)
@@ -850,10 +930,13 @@ class SensorProgramTests(unittest.TestCase):
         self.assertIn("neither a camera nor a microphone", refused.stderr)
         self.assertFalse(self.app.exists() or self.agent.exists() or self.calls.exists())
 
+        # As an update over sensors that run: they have to be gone before the new ones are started.
         self.profile.write_text(json.dumps(self.PROFILE))
+        (self.launchd / "loaded").touch()
         installed = self.install(self.profile)
         self.assertEqual(installed.returncode, 0, installed.stdout + installed.stderr)
         self.assertEqual(self.calls.read_text().split(), ["bootout", "bootstrap"])
+        self.assertTrue((self.launchd / "loaded").exists())
         info = plistlib.loads((self.app / "Contents/Info.plist").read_bytes())
         self.assertTrue(info["NSCameraUsageDescription"] and info["NSMicrophoneUsageDescription"])
         self.assertEqual(subprocess.run(["codesign", "--verify", "--strict", str(self.app)]).returncode, 0)
@@ -879,7 +962,7 @@ class SensorProgramTests(unittest.TestCase):
         store.conn.close()
 
         self.assertEqual(self.install("remove").returncode, 0)
-        self.assertFalse(self.app.exists() or self.agent.exists())
+        self.assertFalse(self.app.exists() or self.agent.exists() or (self.launchd / "loaded").exists())
         self.assertTrue(kept.exists())
 
     def test_a_result_is_written_as_the_table_names_it(self):
