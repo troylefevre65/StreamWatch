@@ -2,7 +2,9 @@
 
 Notable changes to StreamWatch. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.3.0] - 2026-12-25
+
+For this release the tests were run, and RateCue 0.10.0, the first without a camera or microphone check of its own, was asked the commands the gate lets through: `--version`, `menu-status`, `log-format` and `decoder-status`. It answered each, with Music stopped. The collector and the agent were not run again for it. **No camera, microphone or DAC has been used with the new sensors.**
 
 ### Added
 
@@ -15,7 +17,7 @@ Notable changes to StreamWatch. The format follows [Keep a Changelog](https://ke
 
 ### Fixed
 
-- The documents say what the code does: the view takes the decoder report from 3 seconds before a track's start to 8 after, where the README had a window of 30 seconds either way; a new knowledge base has ten seed leads; only tool results the model has already acted on are shortened; a snapshot writes a row only when a field the collector reads has changed; `LLM_MODEL` has a default; the gate's list in the README has `version` and `--help`; and `RateCue developer model` has `check` and `edit`. The bug report's example names RateCue 0.9.4, whose download is signed and notarized.
+- The documents say what the code does: the view takes the decoder report from 3 seconds before a track's start to 8 after, where the README had a window of 30 seconds either way; a new knowledge base has ten seed leads; only tool results the model has already acted on are shortened; a snapshot writes a row only when a field the collector reads has changed; `LLM_MODEL` has a default; the gate's list in the README has `version` and `--help`; and `RateCue developer model` has `check` and `edit`. The bug report's example names RateCue 0.10.0, whose download is signed and notarized.
 
 ## [0.2.1] - 2026-12-23
 
@@ -69,6 +71,7 @@ Works with RateCue 0.2.0 and earlier.
 
 First public release: the collector, the read-only SSH gate, the research agent, the three-way comparison, and best-effort sequence prediction metrics.
 
+[0.3.0]: https://github.com/troylefevre65/StreamWatch/releases/tag/v0.3.0
 [0.2.1]: https://github.com/troylefevre65/StreamWatch/releases/tag/v0.2.1
 [0.2.0]: https://github.com/troylefevre65/StreamWatch/releases/tag/v0.2.0
 [0.1.0]: https://github.com/troylefevre65/StreamWatch/commits/df856e0
