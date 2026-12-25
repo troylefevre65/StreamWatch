@@ -8,7 +8,7 @@ The checks need Python 3.9 or later: no Music subscription, model server, SSH ac
 
    ```sh
    python3 -m compileall -q llm-box mac tests
-   bash -n llm-box/provision.sh mac/install.sh mac/install-sensors.sh mac/authorize-key.sh
+   for script in llm-box/*.sh mac/*.sh; do bash -n "$script"; done
    python3 -m unittest discover -s tests -v
    ```
 
