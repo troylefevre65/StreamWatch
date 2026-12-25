@@ -11,6 +11,7 @@ The [charter](CHARTER.md) remains the authority on what StreamWatch may do. Stre
 - [The collector database](#the-collector-database)
 - [The three-way comparison](#the-three-way-comparison)
 - [Next-track prediction metrics](#next-track-prediction-metrics)
+- [The DAC sensors](#the-dac-sensors)
 - [The SSH gate](#the-ssh-gate)
 - [The agent](#the-agent)
 - [What is kept from leaving](#what-is-kept-from-leaving)
@@ -19,12 +20,13 @@ The [charter](CHARTER.md) remains the authority on what StreamWatch may do. Stre
 
 ## Architecture
 
-StreamWatch is three programs. Two run on the Mac that plays the music, one runs wherever the model is reachable, and the only connection between the two sides is one SSH key locked to one command.
+StreamWatch is three programs, and an optional fourth. The collector, the gate and the optional sensors run on the Mac that plays the music, the agent runs wherever the model is reachable, and the only connection between the two sides is one SSH key locked to one command.
 
 | Program | Runs on | Started by | What it does |
 | --- | --- | --- | --- |
 | [`mac/collector.py`](mac/collector.py) | The Mac | The LaunchAgent `com.streamwatch.collector` | Observes Music's log, playback, the output device and RateCue's snapshot, and writes `~/streamwatch/streamwatch.db`. Standard library only. It needs no model. |
 | [`mac/readonly_gate.py`](mac/readonly_gate.py) | The Mac | `sshd`, as the forced command of the agent's key | Answers one request per connection: a read-only SQL query, or one diagnostic from an allowlist. |
+| [`mac/sensors`](mac/sensors), optional | The Mac | The LaunchAgent `com.streamwatch.sensors` | Reads a DAC's lights with a camera and its relay with a microphone, and adds rows to the collector's database. See [the DAC sensors](#the-dac-sensors). |
 | [`llm-box/agent.py`](llm-box/agent.py) | The model host | The systemd unit `streamwatch-agent` | Runs the research loop against a model, and keeps its own `agent.db`, `report.md` and `proposals/`. |
 
 In the temporary single-Mac arrangement the agent runs on the Mac as the LaunchAgent `com.streamwatch.agent` and still reaches the collector's data through the gate, over SSH to the same machine. See [OPERATIONS.md](OPERATIONS.md#temporary-agent-on-the-mac).
@@ -82,7 +84,8 @@ A matching message is kept in `raw_log` only when it also matches a keep-list of
 | `ratecue_status` | Change in what RateCue displayed | `raw_json` |
 | `device_state` | Sample of the default output device | `name`, `raw_json` |
 | `track_format_cache`, `track_transitions`, `prediction_events` | Private prediction state, keyed by persistent ID | The whole table |
-| `collector_health` | Message from the collector about itself | No |
+| `dac_checks` | Change of the DAC's rate that the [optional sensors](#the-dac-sensors) watched | No |
+| `collector_health` | Message from the collector, or from the sensors, about itself | No |
 
 | View | What it gives |
 | --- | --- |
@@ -131,6 +134,57 @@ database. The agent receives daily aggregate `prediction_metrics`, without
 playback IDs, exact times or individual queue entries. A hit is historical
 evidence, never permission to change audio hardware.
 
+## The DAC sensors
+
+Core Audio's nominal rate is what the Mac has set. Many DACs show with a light of their own which rate they have locked to, and click a relay when it changes. [`mac/sensors`](mac/sensors) reads both, with a camera pointed at the lights and a microphone near the relay, and holds each change of rate against them. A row says what rate the DAC locked to. It says nothing of the source's format, the bit depth or the samples.
+
+**What has been tried.** The rule, the reading of a picture and of a sound, the installer and the writing of a row are tested with made-up input. The program has found a real output device, read its rate and attached to it. No change of rate, camera, microphone or DAC has gone through it, macOS has not been asked for either permission, and its use of the processor has not been measured. Nobody has made a DAC's profile yet.
+
+**Why it is a program of its own.** macOS grants the camera and the microphone to a program that says why it wants them. The Python that runs the collector says nothing of the kind. [`mac/install-sensors.sh`](mac/install-sensors.sh) builds `StreamWatchSensors.app` on the Mac with `swiftc`, which comes with the same Apple tools as `/usr/bin/python3`, signs it ad hoc, and runs it as the LaunchAgent `com.streamwatch.sensors`. It needs macOS 15 or later, as RateCue does.
+
+**What it does.** Once a second it looks for the DAC its profile names and asks Core Audio whether anything plays through it. While something does, and for 10 seconds after, the camera and the microphone are on. Core Audio tells it when the DAC's rate changes, whoever changed it, and each change is one row in `dac_checks`. It reads Core Audio and sets nothing there.
+
+| `outcome` | What was seen |
+| --- | --- |
+| `dac_rate_confirmed` | Within two seconds of the change the lights came to the new rate. |
+| `transition_verified` | The same, and the relay clicked with the change. |
+| `failed` | The lights ended on another rate, given in `light_rate_hz`. |
+| `incomplete` | The lights gave no reading that counts. |
+| `superseded` | The rate changed again before the lights had shown this one. |
+
+`light_delay_s` is how long after the change the lights first showed the rate they ended on, and `click_offset_s` where the click lay, negative when it came first.
+
+- **A light counts** when the lock light and one rate's light reach `minimumBrightness`, that light is brighter than every other by `minimumMargin`, and this has held for 0.16 seconds over pictures no more than 0.25 seconds apart. The light's `confidence` in the profile has to be above 0.95.
+- **A click** is a stretch of sound whose peak reaches `minimumPeak` and is `minimumCrestFactor` times its mean level (RMS) or more. It belongs to a change when it lies within `maximumLatency` seconds of it, on either side.
+
+**The rule is not quite RateCue's.** RateCue began a check when it had read back a rate it had written itself, asked for a track change as well, and counted a click from the start of its write. StreamWatch sees every change of rate but no write, so it begins at the moment Core Audio reports the change and takes a click from either side of it. RateCue also failed a check on any one reading of another rate. A DAC can go on showing the old rate until it has locked again, so here the rate the lights end on decides.
+
+**The profile** is one JSON file for one DAC. The installer copies it to `~/streamwatch/sensors.json`.
+
+```json
+{
+  "deviceUID": "<the DAC's identifier>",
+  "camera": {
+    "deviceID": "<the camera's identifier>",
+    "lock": {"x": 0.10, "y": 0.40, "width": 0.05, "height": 0.05},
+    "minimumBrightness": 0.5,
+    "minimumMargin": 0.2,
+    "indicators": [
+      {"rate": 44100, "confidence": 0.98, "region": {"x": 0.30, "y": 0.40, "width": 0.05, "height": 0.05}},
+      {"rate": 96000, "confidence": 0.98, "region": {"x": 0.50, "y": 0.40, "width": 0.05, "height": 0.05}}
+    ]
+  },
+  "microphone": {
+    "deviceID": "<the microphone's identifier>",
+    "minimumPeak": 0.2,
+    "minimumCrestFactor": 6,
+    "maximumLatency": 0.5
+  }
+}
+```
+
+The numbers here only show the form. `mac/install-sensors.sh devices` lists the identifiers. `deviceUID` is the output device as Core Audio knows it: where a converter sits between the Mac and the DAC, that is the converter, and the lights and the relay are still the DAC's. A region is given in fractions of the camera's picture, which is 640 by 480 where the camera allows it, from the top left. Two to sixteen lights can be named, each with its own rate, so a DAC that shows a rate by two lights together cannot be described. `confidence` is the share of trials, kept apart from the ones used to find the numbers, in which that light was read right. The camera or the microphone can be left out. Without the camera no rate is confirmed, because a click says that something changed and not what. There is no tool yet that finds these numbers.
+
 ## The SSH gate
 
 The agent's key is installed in `authorized_keys` as `command="…readonly_gate.py",restrict`. Whatever the client asks for, `sshd` runs the gate, and `restrict` turns off forwarding and terminal allocation. Installing the same key again replaces an older, unrestricted entry for it ([`mac/authorize-key.sh`](mac/authorize-key.sh)).
@@ -169,7 +223,7 @@ The gate cannot give a shell, write a file, read an arbitrary preference domain,
 ### How the agent runs
 
 1. **Sync.** It refreshes the git mirrors (at most hourly) and notes new RateCue commits.
-2. **Observe.** It pulls new rows from `track_formats`, updates the scorecard, and flags `RC_MISMATCH`, `RC_UNKNOWN`, `LS_MISMATCH`, `AMBIGUOUS` (competing lifecycles), `no_format` and `resampled?` (stream rate differs from device rate). Flagged plays and new format/device combinations become leads automatically.
+2. **Observe.** It pulls new rows from `track_formats`, updates the scorecard, and flags `RC_MISMATCH`, `RC_UNKNOWN`, `LS_MISMATCH`, `AMBIGUOUS` (competing lifecycles), `no_format` and `resampled?` (stream rate differs from device rate). Flagged plays and new format/device combinations become leads automatically. It also counts the outcomes in `dac_checks`, where there are any, and opens one lead for each pair of rates the DAC's lights and Core Audio disagreed on.
 3. **Investigate.** It picks the highest-priority open lead. The LLM gets a brief: scorecard, new observations, existing proposals, findings so far, searches already run, recently closed leads, and the focus lead. It then works with its tools for up to `MAX_STEPS` steps, recording findings, drafting proposals and spawning follow-up leads.
 4. **Close.** It marks the lead `done` or `dead_end`. A lead still open after 4 attempts is closed automatically.
 5. **Exhaustion.** When no leads remain, it brainstorms new avenues. After 3 brainstorms that produce nothing new, it idles: it keeps watching for new observations and brainstorms again once a day.
@@ -235,15 +289,17 @@ A fetched page is evidence, not instruction: the agent's system prompt tells the
 
 ## Tests and checks
 
-The checks need Python 3.9 or later and nothing else: no Music subscription, model server, SSH access or audio hardware.
+The checks need Python 3.9 or later: no Music subscription, model server, SSH access or audio hardware. The sensors' tests also need a Swift compiler, and are skipped without one.
 
 ```sh
 python3 -m compileall -q llm-box mac tests
-bash -n llm-box/provision.sh mac/install.sh mac/authorize-key.sh
+bash -n llm-box/provision.sh mac/install.sh mac/install-sensors.sh mac/authorize-key.sh
 python3 -m unittest discover -s tests -v
 ```
 
 [`tests/test_streamwatch.py`](tests/test_streamwatch.py) covers repeated-track detection, report association, competing lifecycle starts, stale device state, SQL privacy authorization, the agent-readable `track_formats` view, the log and CLI allowlists, forced-key replacement, redirect checks, external-query redaction and transcript trimming. The agent's tests stub the `openai` package when it is not installed.
+
+[`tests/SensorRuleTests.swift`](tests/SensorRuleTests.swift) tests the sensors' rule with made-up pictures, sounds and readings, on macOS and on Ubuntu. On a Mac the suite also builds the sensors with their installer in a temporary home folder, with a stand-in for `launchctl` and a profile for a DAC that does not exist, so macOS is not asked for the camera or the microphone.
 
 The [workflow](.github/workflows/check.yml) runs the same three commands on every push and pull request, on Ubuntu with Python 3.11, after installing the pinned dependencies in [`llm-box/requirements.txt`](llm-box/requirements.txt).
 

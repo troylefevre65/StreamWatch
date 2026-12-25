@@ -28,6 +28,9 @@ On the Mac:
 | Playback database | `~/streamwatch/streamwatch.db` |
 | Collector log | `~/streamwatch/collector.err.log` and `collector.out.log` |
 | Collector LaunchAgent | `~/Library/LaunchAgents/com.streamwatch.collector.plist` |
+| DAC sensors, if installed | `~/streamwatch/StreamWatchSensors.app`, with its log in `sensors.err.log` |
+| The DAC's profile | `~/streamwatch/sensors.json` |
+| Sensors' LaunchAgent | `~/Library/LaunchAgents/com.streamwatch.sensors.plist` |
 
 ## Before a 72-hour session
 
@@ -74,6 +77,26 @@ sqlite3 -header ~/streamwatch/streamwatch.db \
 New predictions remain pending until the next or second-next track boundary.
 They are useful for measurement and RateCue lead generation only; do not feed
 them into a hardware-write path.
+
+## DAC sensors smoke test
+
+The sensors are optional and installed on their own, after the collector: see [the README](README.md#optional-watch-the-dac-itself). Play something through the DAC, change to a track of another sample rate, and look:
+
+```bash
+launchctl print "gui/$(id -u)/com.streamwatch.sensors" | \
+  grep -E 'state =|pid =|last exit code'
+sqlite3 -header ~/streamwatch/streamwatch.db \
+  "SELECT datetime(ts,'unixepoch','localtime') AS at, previous_rate_hz, rate_hz, outcome,
+          light_rate_hz, light_delay_s, click_offset_s
+   FROM dac_checks ORDER BY ts DESC LIMIT 10;"
+sqlite3 ~/streamwatch/streamwatch.db \
+  "SELECT datetime(ts,'unixepoch','localtime'), message FROM collector_health
+   WHERE component='sensors' ORDER BY ts DESC LIMIT 10;"
+```
+
+No row means no change of rate while the sensors were watching. The messages say when the DAC, the camera or the microphone is missing or not allowed. A sensor that fails is tried again after a minute.
+
+After an update of StreamWatch, run `mac/install-sensors.sh ~/streamwatch/sensors.json`. Each build is a new program to macOS, which can ask for the camera and the microphone again. `mac/install-sensors.sh remove` stops and deletes the sensors, and keeps the profile and the rows.
 
 ## Forced SSH gate smoke test
 

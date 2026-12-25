@@ -48,6 +48,8 @@ Use `https` for any endpoint outside a private network. Give a hosted provider a
 
 The Mac database intentionally retains some local operator metadata so the collector can detect track transitions. The LLM-facing view and SSH authorizer omit track and device identity. Raw audio-log messages, device transport/rate, RateCue status and playback timing are still sensitive operational data. `log show` through the gate returns whatever Music logged in the requested window; see [Hosted models](#hosted-models) for what an agent with a hosted endpoint passes on.
 
+**Camera and microphone.** Only the optional DAC sensors use them: after the operator has installed them and allowed each in macOS, and while something plays through the DAC the profile names. Pictures and sound are read in memory and dropped. What is stored is the time of a change of rate, the rate the lights showed and when a click was heard. The microphone hears the room all the same, and macOS shows its camera and microphone marks meanwhile. `~/streamwatch/sensors.json` holds the identifiers of the DAC, the camera and the microphone. Only its owner can read it, and the gate does not serve it.
+
 External search is blocked when a query contains obvious local paths, IP addresses, UUID-like IDs or email addresses. This is defense in depth, not perfect data-loss prevention. Do not paste private diagnostics into a model or public issue without review.
 
 `raw_log` is pruned after 30 days. Other collector and agent tables are currently retained until an operator backs them up and deletes them. Captures should be private and checksummed.
