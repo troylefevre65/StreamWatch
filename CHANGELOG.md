@@ -4,7 +4,7 @@ Notable changes to StreamWatch. The format follows [Keep a Changelog](https://ke
 
 ## [Unreleased]
 
-On a dedicated box, run `provision.sh` again with this update: the service file has a new line, without which systemd starts an agent again that has stopped itself. A Mac needs nothing but the new `agent.py` and a restart of the agent.
+On a dedicated box, run `provision.sh` again with this update: the service file has a new line, without which systemd starts an agent again that has stopped itself. On a Mac, run `mac/install.sh` again, which installs the new gate. An agent that runs on the Mac needs the new `agent.py` and a restart as well.
 
 ### Added
 
@@ -20,6 +20,10 @@ On a dedicated box, run `provision.sh` again with this update: the service file 
 
 - **A new connection to the model no longer waits 75 seconds on an address where nothing answers.** The name of the model's host can lead to several addresses, which are tried in turn, and the agent allowed each one as long as it allows an answer. macOS gives up after 75 seconds. Seen on Dec 25, 2026 with a Windows PC by its `.local` name, which gives an IPv6 address first, while the model server answers on IPv4: 2,979 of 17,552 answers over five days had taken 75 seconds or more. `LLM_CONNECT_TIMEOUT` now allows each address 2 seconds.
 - **A lead is counted as attempted only once the model has answered.** A lead still open after `MAX_LEAD_ATTEMPTS` is closed as a dead end, and every run without a model counted as an attempt. On the same Mac four open leads had 16 attempts and not one cycle. Counts already in an agent database stay as they are.
+- **An update no longer leaves the collector stopped.** launchd answers a stop while the old program is still ending, and refuses to start it again before it is gone. `mac/install.sh` did not wait for that. On Dec 25, 2026 an update to 0.3.0 ended with `Bootstrap failed: 5: Input/output error`, and nothing was recorded until the script was run again. It now waits until launchd has let go of the old collector, and so does `mac/install-sensors.sh` for the sensors. If macOS still does not start one, the script says that it is not running. The commands in MODEL-SELECTION.md that restart the agent wait as well.
+- **The agent can ask for RateCue's version again.** `mac/install.sh` links the RateCue CLI to `~/streamwatch/ratecue`, and the gate started RateCue through that link. RateCue up to 0.10.0 does not find its own app then, so `--version` and `version` ended with `The app bundle is missing CFBundleName.` The other commands the gate lets through were answered. On one Mac the agent had asked for the version 11 times from Dec 6 to 16, 2026, and spent a whole cycle on the error. The gate now starts RateCue by its real path.
+
+These two were found or checked on a Mac with macOS 27.3.1. The two installers are tested with a stand-in for `launchctl` that lets a service go only after a moment. **The mended installer has not been run over a real collector yet.**
 
 ## [0.3.0] - 2026-12-25
 

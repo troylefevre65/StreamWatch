@@ -25,7 +25,7 @@ The [developer and engineer guide](DEVELOPER-ENGINEER.md) describes how these pa
 | [`mac/readonly_gate.py`](mac/readonly_gate.py) | The forced SSH command: read-only SQL with private columns denied, and an allowlist of diagnostics. |
 | [`mac/sensors/`](mac/sensors) | The optional DAC sensors, in Swift: the rule in `SensorRule.swift`, the camera, microphone, Core Audio and database around it in `SensorWatch.swift`. |
 | [`llm-box/agent.py`](llm-box/agent.py) | The research agent: observation, leads, tools, findings, and proposal drafts. |
-| [`mac/install.sh`](mac/install.sh), [`mac/install-sensors.sh`](mac/install-sensors.sh), [`llm-box/provision.sh`](llm-box/provision.sh) | Installation on the Mac, of the optional sensors, and on the model host. |
+| [`mac/install.sh`](mac/install.sh), [`mac/install-sensors.sh`](mac/install-sensors.sh), [`llm-box/provision.sh`](llm-box/provision.sh) | Installation on the Mac, of the optional sensors, and on the model host. The first two stop and start their LaunchAgent with [`mac/launchd.sh`](mac/launchd.sh). |
 | [`tests/`](tests) | Unit tests for all of the above. |
 
 ## Boundaries that changes must keep

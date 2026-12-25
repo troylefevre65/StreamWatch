@@ -13,13 +13,14 @@ LABEL="com.streamwatch.sensors"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 NAME="StreamWatchSensors.app"
 PROFILE="$DEST/sensors.json"
+. "$SRC/launchd.sh"
 
 if [ $# -ne 1 ]; then
   sed -n '5,7s/^# *//p' "$0"; exit 2
 fi
 
 if [ "$1" = remove ]; then
-  launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
+  stop_agent
   rm -rf "$PLIST" "${DEST:?}/$NAME"
   echo "Sensors removed. The profile, $PROFILE, and the recorded checks are kept."
   exit 0
@@ -49,7 +50,7 @@ if ! sqlite3 -readonly "$DEST/streamwatch.db" "SELECT count(*) FROM dac_checks" 
   echo "The collector is not installed, or is older than the sensors. Run $SRC/install.sh first."; exit 1
 fi
 
-launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
+stop_agent
 rm -rf "${DEST:?}/$NAME"
 cp -R "$APP" "$DEST/$NAME"
 # The profile names this Mac's devices, so only its owner can read it.
@@ -74,6 +75,6 @@ cat > "$PLIST" <<EOF
 </dict>
 </plist>
 EOF
-launchctl bootstrap "gui/$(id -u)" "$PLIST"
+start_agent
 echo "Sensors installed and started ($PLIST)."
 echo "When the DAC is connected, macOS asks to let StreamWatch Sensors use the camera and the microphone. Allow both."

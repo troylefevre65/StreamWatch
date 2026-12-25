@@ -10,6 +10,7 @@ DEST="$HOME/streamwatch"
 LABEL="com.streamwatch.collector"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 PY=/usr/bin/python3
+. "$SRC/launchd.sh"
 
 if ! "$PY" -c 'import sqlite3' 2>/dev/null; then
   echo "python3 is not available. Run: xcode-select --install   (then re-run this script)"; exit 1
@@ -39,8 +40,8 @@ cat > "$PLIST" <<EOF
 </plist>
 EOF
 
-launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
-launchctl bootstrap "gui/$(id -u)" "$PLIST"
+stop_agent
+start_agent
 echo "Collector installed and started ($PLIST)."
 
 # Link the RateCue CLI so the gate can run its read-only subcommands (menu-status, log-format, ...).
