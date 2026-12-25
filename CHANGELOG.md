@@ -2,6 +2,25 @@
 
 Notable changes to StreamWatch. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+On a dedicated box, run `provision.sh` again with this update: the service file has a new line, without which systemd starts an agent again that has stopped itself. A Mac needs nothing but the new `agent.py` and a restart of the agent.
+
+### Added
+
+- **The agent stops itself when its model has answered nothing for 4 hours.** It writes the reason in its log and stays stopped until somebody starts it. Before, it ended after five tries and the service manager started it again, for as long as the model was away; one Mac's log has 348 such runs. `LLM_SILENCE_LIMIT` sets the time, and `0` keeps the agent trying. An agent that idles because its leads are used up asks the model nothing and is not stopped. [What to do then](OPERATIONS.md#the-agent-stopped-by-itself) is in OPERATIONS.md.
+  - On a Mac the agent unloads its LaunchAgent, `com.streamwatch.agent`, as **Stop Agent** in RateCue's Developer Mode does. **Start Agent** there starts it again.
+  - On a dedicated box it exits with status 69, and the service file tells systemd to leave it stopped then.
+
+### Changed
+
+- While the model is away the agent stays up and starts another cycle after five failed tries, where it used to end with a traceback and be started again.
+
+### Fixed
+
+- **A new connection to the model no longer waits 75 seconds on an address where nothing answers.** The name of the model's host can lead to several addresses, which are tried in turn, and the agent allowed each one as long as it allows an answer. macOS gives up after 75 seconds. Seen on Dec 25, 2026 with a Windows PC by its `.local` name, which gives an IPv6 address first, while the model server answers on IPv4: 2,979 of 17,552 answers over five days had taken 75 seconds or more. `LLM_CONNECT_TIMEOUT` now allows each address 2 seconds.
+- **A lead is counted as attempted only once the model has answered.** A lead still open after `MAX_LEAD_ATTEMPTS` is closed as a dead end, and every run without a model counted as an attempt. On the same Mac four open leads had 16 attempts and not one cycle. Counts already in an agent database stay as they are.
+
 ## [0.3.0] - 2026-12-25
 
 For this release the tests were run, and RateCue 0.10.0, the first without a camera or microphone check of its own, was asked the commands the gate lets through: `--version`, `menu-status`, `log-format` and `decoder-status`. It answered each, with Music stopped. The collector and the agent were not run again for it. **No camera, microphone or DAC has been used with the new sensors.**

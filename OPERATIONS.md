@@ -199,6 +199,8 @@ launchctl print "gui/$(id -u)/com.streamwatch.agent" | \
 tail -80 ~/streamwatch/agent.out.log
 ```
 
+When launchd finds no such service, the agent is stopped. If [it stopped itself](#the-agent-stopped-by-itself), the log's last line says so.
+
 Healthy operation includes:
 
 - model requests returning `HTTP/1.1 200`;
@@ -245,7 +247,7 @@ This mode is for a remote-model test while a dedicated LLM box is being built. I
 
    To use a different model later, change those settings and restart the agent, or select one in RateCue under **Developer Mode → Agent Model**. For an endpoint outside your network, read [Hosted models](SECURITY.md#hosted-models) first; the agent then defaults to `LOG_SCOPE=playback`.
 
-6. For a foreground smoke test, source that environment and run the checked-out `llm-box/agent.py` with the venv. For unattended use, wrap those commands in a `~/streamwatch/run-agent.sh` script and a LaunchAgent that logs under `~/streamwatch/`. Do not put the LaunchAgent plist in the Git repository; it contains local paths.
+6. For a foreground smoke test, source that environment and run the checked-out `llm-box/agent.py` with the venv. For unattended use, wrap those commands in a `~/streamwatch/run-agent.sh` script and a LaunchAgent that logs under `~/streamwatch/`. Name it `com.streamwatch.agent`: RateCue's Developer Mode starts and stops the agent by that name, and so does the agent when it stops itself. Do not put the LaunchAgent plist in the Git repository; it contains local paths.
 7. Confirm the forced-key query, OpenAI tool call, collector smoke test and completed agent cycle before leaving it unattended.
 
 Prefer low I/O and CPU priority (`Nice`, `LowPriorityIO`, `ProcessType=Background`) for the temporary LaunchAgent. Never move model weights or the inference service onto the collection appliance.
@@ -337,9 +339,23 @@ tail -40 ~/streamwatch/collector.err.log
 
 The process is technically alive, but the model is not making progress. Do not trust the cycle summary. Stop or replace the model, reduce `MAX_STEPS` temporarily, and retain the collector data. Prefer a conventional instruction-following model.
 
+### The agent stopped by itself
+
+The last line of its log says `Stopping: the model at … has answered nothing for 4.0 hours`. The model's server was off or out of reach for all of `LLM_SILENCE_LIMIT`, and the agent does not come back by itself when the server does. Start the server, then the agent.
+
+- **Temporary same-Mac deployment:** choose **Developer Mode → Start Agent** in RateCue, or run the command below. The agent also starts at the next login.
+
+  ```bash
+  launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.streamwatch.agent.plist
+  ```
+
+- **Dedicated box:** `sudo systemctl start streamwatch-agent`. Until then `systemctl status` shows the service as failed, with `status=69`. The agent also starts at the next boot.
+
+For a server that is often off for longer, raise `LLM_SILENCE_LIMIT`, or set it to `0` and the agent keeps trying.
+
 ### No completed cycle
 
-Check model reachability, `NO_THINK`, token budget and `LLM_TIMEOUT`. The first cycle is allowed to take longer when it clones repositories. A model endpoint returning chat text is not enough if it never returns a tool call.
+Check model reachability, `NO_THINK`, token budget and `LLM_TIMEOUT`. If cycles are slow though the model is quick, look at where the host's name leads: an address on which nothing answers costs `LLM_CONNECT_TIMEOUT` with every new connection, and the IPv4 address in `LLM_BASE_URL` avoids that. The first cycle is allowed to take longer when it clones repositories. A model endpoint returning chat text is not enough if it never returns a tool call.
 
 ### `track_formats` is denied as a private column
 
