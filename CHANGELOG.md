@@ -24,7 +24,7 @@ On a dedicated box, run `provision.sh` again with this update: the service file 
 - **The agent can ask for RateCue's version again.** `mac/install.sh` links the RateCue CLI to `~/streamwatch/ratecue`, and the gate started RateCue through that link. RateCue up to 0.10.0 does not find its own app then, so `--version` and `version` ended with `The app bundle is missing CFBundleName.` The other commands the gate lets through were answered. On one Mac the agent had asked for the version 11 times from Dec 6 to 16, 2026, and spent a whole cycle on the error. The gate now starts RateCue by its real path.
 - For developers: the check of the shell scripts reads each of them. `bash -n` with several names reads only the first, so GitHub's check had never read the Mac's.
 
-These three were found or checked on a Mac with macOS 27.3.1. The two installers are tested with a stand-in for `launchctl` that lets a service go only after a moment. **The mended installer has not been run over a real collector yet.**
+These three were found or checked on a Mac with macOS 27.3.1. The two installers are tested with a stand-in for `launchctl` that lets a service go only after a moment. On Dec 25, 2026 `mac/install.sh` was run once over a collector at work. The old one was still there at the first look, the new one was started about 0.2 seconds later, and the next playback event was recorded 22 seconds after the last one before the run. Not seen: a collector that takes a second or longer to end, and the sensors' installer over sensors at work.
 
 ## [0.3.0] - 2026-12-25
 
