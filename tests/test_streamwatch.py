@@ -36,6 +36,7 @@ try:
 except ImportError:
     fake_openai = types.ModuleType("openai")
     fake_openai.OpenAI = object
+    fake_openai.Timeout = lambda timeout, connect: types.SimpleNamespace(read=timeout, connect=connect)
     sys.modules["openai"] = fake_openai
 
 agent = load("streamwatch_agent", "llm-box/agent.py")
@@ -1158,6 +1159,108 @@ class AgentTests(unittest.TestCase):
         with mock.patch.object(agent.time, "sleep") as sleep:
             self.assertEqual(instance.chat([], []), "completion")
         sleep.assert_called_once()
+
+    def test_a_dead_address_of_the_model_host_is_given_up_quickly(self):
+        built = []
+        for auth in ("key", "anthropic-login"):
+            with mock.patch.object(agent, "LLM_AUTH", auth), mock.patch.object(agent, "login_token", lambda: "token"), \
+                    mock.patch.object(agent, "OpenAI", lambda **kwargs: built.append(kwargs)):
+                agent.Agent.__new__(agent.Agent).connect()
+        for kwargs in built:
+            self.assertEqual(kwargs["timeout"].connect, agent.LLM_CONNECT_TIMEOUT)
+            self.assertEqual(kwargs["timeout"].read, agent.LLM_TIMEOUT)
+        self.assertEqual(len(built), 2)
+        self.assertLess(agent.LLM_CONNECT_TIMEOUT, 10)
+
+    def agent_with_a_clock(self, limit, answers):
+        """An agent whose waiting takes no time. `answers` is what the model does with each request in turn."""
+        clock = types.SimpleNamespace(now=1000.0)
+        for target, name, value in ((agent.time, "sleep", lambda seconds: setattr(clock, "now", clock.now + seconds)),
+                                    (agent.time, "monotonic", lambda: clock.now), (agent, "LLM_SILENCE_LIMIT", limit)):
+            patch = mock.patch.object(target, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        instance = agent.Agent.__new__(agent.Agent)
+        instance.llm = mock.Mock()
+        instance.llm.chat.completions.create.side_effect = answers
+        return instance, clock
+
+    def test_a_model_that_stays_silent_stops_the_agent_and_costs_no_lead_an_attempt(self):
+        instance, clock = self.agent_with_a_clock(4 * 3600, Exception("Connection error."))
+        with tempfile.TemporaryDirectory() as temp:
+            instance.kb = agent.KB(str(pathlib.Path(temp) / "agent.db"))
+            instance.repos = mock.Mock(**{"sync.return_value": []})
+            instance.observe = lambda: ""
+            instance.brief = lambda lead, mode, observations: "brief"
+            with self.assertLogs("streamwatch", "WARNING"), self.assertRaises(agent.LLMSilent) as raised:
+                instance.run()
+            self.assertEqual(instance.kb.q("SELECT sum(attempts) FROM leads")[0][0], 0)
+            instance.kb.db.close()
+        self.assertIn("Connection error.", str(raised.exception))
+        # It kept trying for the whole limit, and noticed the end of it at the next try.
+        self.assertGreaterEqual(clock.now - 1000, 4 * 3600)
+        self.assertLess(clock.now - 1000, 4 * 3600 + 600)
+
+    def test_an_answer_ends_the_silence_and_a_limit_of_zero_never_stops(self):
+        away = Exception("Connection error.")
+        instance, clock = self.agent_with_a_clock(1000, [away] * 4 + ["completion"] + [away] * 8)
+        with self.assertLogs("streamwatch", "WARNING"):
+            self.assertEqual(instance.chat([], []), "completion")
+            answered = clock.now
+            with self.assertRaises(agent.LLMUnavailable):
+                instance.chat([], [])
+            with self.assertRaises(agent.LLMSilent):
+                instance.chat([], [])
+        self.assertGreaterEqual(clock.now - answered, 1000)
+
+        endless, clock = self.agent_with_a_clock(0, away)
+        with self.assertLogs("streamwatch", "WARNING"):
+            for _ in range(50):
+                with self.assertRaises(agent.LLMUnavailable):
+                    endless.chat([], [])
+        self.assertGreater(clock.now, 12 * 3600)
+
+    def test_a_lead_is_attempted_once_the_model_answers(self):
+        with tempfile.TemporaryDirectory() as temp:
+            instance = agent.Agent.__new__(agent.Agent)
+            instance.kb = agent.KB(str(pathlib.Path(temp) / "agent.db"))
+            instance.brief = lambda lead, mode, observations: "brief"
+            words = types.SimpleNamespace(content="words, and no tool call", tool_calls=None)
+            answer = types.SimpleNamespace(choices=[types.SimpleNamespace(finish_reason="stop", message=words)])
+            lead = instance.kb.next_lead()
+            instance.chat = mock.Mock(side_effect=agent.LLMUnavailable("LLM unavailable"))
+            with self.assertRaises(agent.LLMUnavailable):
+                instance.run_cycle("lead", lead, "")
+            attempts = "SELECT attempts FROM leads WHERE id=?"
+            self.assertEqual(instance.kb.q(attempts, (lead["id"],))[0][0], 0)
+            instance.chat = mock.Mock(return_value=answer)
+            instance.run_cycle("lead", lead, "")
+            self.assertEqual(instance.chat.call_count, 2)
+            self.assertEqual(instance.kb.q(attempts, (lead["id"],))[0][0], 1)
+            instance.kb.db.close()
+
+    def test_an_agent_that_stops_itself_is_not_restarted(self):
+        def stop(service):
+            with mock.patch.object(agent, "Agent") as made, mock.patch.object(agent.logging, "basicConfig"), \
+                    mock.patch.object(agent.sys, "platform", "darwin"), \
+                    mock.patch.dict(agent.os.environ, {"XPC_SERVICE_NAME": service}), \
+                    mock.patch.object(agent.subprocess, "run") as run:
+                run.return_value = types.SimpleNamespace(returncode=0, stdout="", stderr="")
+                made.return_value.run.side_effect = agent.LLMSilent("the model has answered nothing for 4.0 hours")
+                with self.assertLogs("streamwatch", "ERROR") as logged, self.assertRaises(SystemExit) as raised:
+                    agent.main()
+            self.assertIn("answered nothing for 4.0 hours", logged.output[0])
+            self.assertEqual(raised.exception.code, agent.SILENT_EXIT)
+            return [call.args[0] for call in run.call_args_list]
+
+        # launchd restarts whatever exits, so the agent is unloaded by the name RateCue starts it by.
+        self.assertEqual(stop("com.streamwatch.agent"),
+                         [["/bin/launchctl", "bootout", f"gui/{os.getuid()}/com.streamwatch.agent"]])
+        # Started by hand, or from another program's job, there is nothing of its own to unload.
+        self.assertEqual(stop("0"), [])
+        self.assertEqual(stop("org.example.another-job"), [])
+        # systemd goes by the exit status.
+        self.assertIn(f"\nRestartPreventExitStatus={agent.SILENT_EXIT}\n", (ROOT / "llm-box/provision.sh").read_text())
 
     def test_public_queries_reject_private_identifiers_and_local_paths(self):
         self.assertIsNotNone(agent.public_query_issue('"/Users/listener/Library/test"'))

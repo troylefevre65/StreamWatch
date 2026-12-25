@@ -174,12 +174,14 @@ For a temporary remote model, use `systemctl status streamwatch-agent` and the a
 | `LLM_MODEL` | `qwen3:14b` | The operator's choice: any local model with reliable structured tool calling. The default is what `provision.sh` pulls |
 | `LLM_MAX_TOKENS` | `4096` | Maximum completion; lower values shorten slow thinking models |
 | `LLM_TIMEOUT` | `900` | Per-model-call timeout in seconds |
+| `LLM_CONNECT_TIMEOUT` | `2` | Seconds to wait for each address of the model's host. A name can lead to several addresses, and every new connection tries them in turn |
+| `LLM_SILENCE_LIMIT` | `14400` | Seconds without any answer from the model after which the agent [stops itself](OPERATIONS.md#the-agent-stopped-by-itself). `0` keeps it trying |
 | `NO_THINK` | `0` | `1` sends `chat_template_kwargs.enable_thinking=false` (and a prompt fallback): faster, shallower cycles |
 | `MAC_SSH` | empty | `<mac-user>@<mac-host>`; empty disables live Mac tools and observations |
 | `MAC_SSH_KEY` | `~/.ssh/id_ed25519` | Private half of the forced-command key |
 | `MAX_STEPS` | `12` | Tool steps per cycle |
 | `MAX_LEAD_ATTEMPTS` | `4` | Attempts before an unanswered lead is auto-closed |
-| `MAX_CYCLES` | `0` | Zero runs forever; a positive value is useful for bounded smoke tests |
+| `MAX_CYCLES` | `0` | Zero sets no limit; a positive value is useful for bounded smoke tests |
 | `CONTEXT_CHAR_BUDGET` | `32000` | About 9K tokens, with the 14 tool schemas counted inside it. Raise it together with `OLLAMA_CONTEXT_LENGTH` |
 | `GITHUB_TOKEN` | empty | Fine-grained, public read-only. Needed for code search |
 | `RATECUE_REPO` | `troylefevre65/RateCue` | Target of proposals |

@@ -227,6 +227,7 @@ The gate cannot give a shell, write a file, read an arbitrary preference domain,
 3. **Investigate.** It picks the highest-priority open lead. The LLM gets a brief: scorecard, new observations, existing proposals, findings so far, searches already run, recently closed leads, and the focus lead. It then works with its tools for up to `MAX_STEPS` steps, recording findings, drafting proposals and spawning follow-up leads.
 4. **Close.** It marks the lead `done` or `dead_end`. A lead still open after 4 attempts is closed automatically.
 5. **Exhaustion.** When no leads remain, it brainstorms new avenues. After 3 brainstorms that produce nothing new, it idles: it keeps watching for new observations and brainstorms again once a day.
+6. **A model that does not answer.** The agent tries a request five times over about a quarter of an hour, then gives the cycle up and starts another. A lead counts as attempted only once the model has answered. After `LLM_SILENCE_LIMIT` without any answer (4 hours by default) the agent stops itself, and it stays stopped. On a Mac it unloads its LaunchAgent, because launchd would start it again. On a dedicated box its exit status tells systemd not to. Only requests count: an agent that idles asks the model nothing, and is not stopped for that.
 
 A new `agent.db` starts with 10 seed leads, written as questions to verify:
 - how well the next-track format predictor does, from `prediction_metrics`, which is also added again at every start;

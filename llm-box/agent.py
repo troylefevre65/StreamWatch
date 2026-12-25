@@ -13,7 +13,8 @@ Each cycle it:
 
 Context is rebuilt from the database every cycle, so it can run indefinitely. When every lead
 is closed it brainstorms new avenues; after repeated empty brainstorms it idles, waking up for
-new observations and re-brainstorming once a day.
+new observations and re-brainstorming once a day. It stops itself when the model has answered nothing
+for LLM_SILENCE_LIMIT, and stays stopped until somebody starts it.
 """
 import base64
 import difflib
@@ -34,7 +35,7 @@ import urllib.request
 from datetime import datetime
 from urllib.parse import urljoin, urlparse
 
-from openai import OpenAI
+from openai import OpenAI, Timeout
 
 ENV = os.environ.get
 LLM_BASE_URL = ENV("LLM_BASE_URL", "http://127.0.0.1:11434/v1")
@@ -50,6 +51,13 @@ LLM_MAX_TOKENS = int(ENV("LLM_MAX_TOKENS", "4096"))
 # because hosted models increasingly accept only their own default. 'none' sends no temperature.
 LLM_TEMPERATURE = ENV("LLM_TEMPERATURE", "").strip().lower()
 LLM_TIMEOUT = float(ENV("LLM_TIMEOUT", "900"))
+# How long to wait for each address of the model's host. A name can lead to several, and every new connection tries
+# them in turn. Without a limit of its own a dead one is waited for until the system gives up, 75 s on macOS.
+LLM_CONNECT_TIMEOUT = float(ENV("LLM_CONNECT_TIMEOUT", "2"))
+# Stop the agent when the model has answered nothing for this long. 0 = keep trying.
+LLM_SILENCE_LIMIT = float(ENV("LLM_SILENCE_LIMIT", "14400"))
+# The LaunchAgent the agent runs as on a Mac. RateCue's Developer Mode starts and stops it by this name.
+LAUNCHD_LABEL = "com.streamwatch.agent"
 NO_THINK = ENV("NO_THINK", "0") == "1"
 MAC_SSH = ENV("MAC_SSH", "")  # e.g. musicuser@mac-mini.local ; empty = Mac tools disabled
 MAC_SSH_KEY = ENV("MAC_SSH_KEY", os.path.expanduser("~/.ssh/id_ed25519"))
@@ -68,7 +76,7 @@ CYCLE_PAUSE = float(ENV("CYCLE_PAUSE", "30"))
 LOG_SCOPE = ENV("LOG_SCOPE", "").strip().lower()
 IDLE_PAUSE = float(ENV("IDLE_PAUSE", "900"))
 MAX_LEAD_ATTEMPTS = int(ENV("MAX_LEAD_ATTEMPTS", "4"))
-MAX_CYCLES = int(ENV("MAX_CYCLES", "0"))  # 0 = run forever
+MAX_CYCLES = int(ENV("MAX_CYCLES", "0"))  # 0 = no limit
 PAGE_WINDOW = 6000
 GITHUB_TOKEN = ENV("GITHUB_TOKEN", "")  # read-only token; required for GitHub code search, raises other limits
 GITHUB_MIN_INTERVAL = float(ENV("GITHUB_MIN_INTERVAL", "7"))  # code search allows 10 requests/min
@@ -866,6 +874,10 @@ def html_to_text(html):
 
 
 class Agent:
+    # When the first request since the model's last answer was sent, on a clock that stands still while the
+    # computer sleeps. None while the model answers.
+    silent_since = None
+
     def __init__(self):
         self.kb = KB(AGENT_DB)
         self.mac = Mac()
@@ -1524,11 +1536,12 @@ class Agent:
 
     def connect(self):
         """Builds the model client. With a login in place of a key this is repeated as its tokens expire."""
+        timeout = Timeout(LLM_TIMEOUT, connect=LLM_CONNECT_TIMEOUT)
         if LLM_AUTH == "anthropic-login":
-            self.llm = OpenAI(base_url=LLM_BASE_URL, api_key=login_token(), timeout=LLM_TIMEOUT, max_retries=0,
+            self.llm = OpenAI(base_url=LLM_BASE_URL, api_key=login_token(), timeout=timeout, max_retries=0,
                               default_headers={"anthropic-beta": "oauth-2025-04-20"})
         else:
-            self.llm = OpenAI(base_url=LLM_BASE_URL, api_key=LLM_API_KEY, timeout=LLM_TIMEOUT, max_retries=0)
+            self.llm = OpenAI(base_url=LLM_BASE_URL, api_key=LLM_API_KEY, timeout=timeout, max_retries=0)
         self.llm_connected = time.time()
 
     def chat(self, messages, tools):
@@ -1536,8 +1549,10 @@ class Agent:
         for attempt in range(5):
             if LLM_AUTH == "anthropic-login" and time.time() - getattr(self, "llm_connected", 0) > LOGIN_TOKEN_MAX_AGE:
                 self.connect()
+            asked = time.monotonic()
             try:
                 response = self.llm.chat.completions.create(**self.chat_request(messages, tools))
+                self.silent_since = None
                 self.count_usage(response)
                 return response
             except Exception as e:
@@ -1554,9 +1569,14 @@ class Agent:
                 if status == 400 and self.adapt_request(e):
                     log.warning("LLM refused a request option (%s); adjusted, retrying now", e)
                     continue
+                self.silent_since = asked if self.silent_since is None else self.silent_since
+                silence = time.monotonic() - self.silent_since
+                if 0 < LLM_SILENCE_LIMIT <= silence:
+                    raise LLMSilent(f"the model at {LLM_BASE_URL} has answered nothing for {silence / 3600:.1f} hours "
+                                    f"(last failure: {e})") from e
                 log.warning("LLM call failed (%s); retrying", e)
                 time.sleep(min(30 * 2 ** attempt, 600))
-        raise RuntimeError("LLM unavailable")
+        raise LLMUnavailable("LLM unavailable")
 
     def count_usage(self, response):
         """Adds what the endpoint says a call used to the cycle's total. On a hosted model this is the bill."""
@@ -1573,8 +1593,6 @@ class Agent:
         self.cycle_lead_id = lead["id"] if lead else None
         self.cycle_finished, self.cycle_new_leads, self.cycle_findings = None, 0, []
         seen_tool_requests, tool_calls, duplicate_tool_calls = set(), 0, 0
-        if lead:
-            self.kb.x("UPDATE leads SET attempts=attempts+1, updated=? WHERE id=?", (time.time(), lead["id"]))
         system = SYSTEM_PROMPT + ("\n/no_think" if NO_THINK else "")
         messages = [{"role": "system", "content": system},
                     {"role": "user", "content": self.brief(lead, mode, observations)}]
@@ -1591,6 +1609,9 @@ class Agent:
                                  f"findings, add leads for unexplored avenues,{focus} then call finish_cycle."})
             self.trim(messages, tools)
             resp = self.chat(messages, tools).choices[0]
+            if lead and steps == 1:
+                # Counted at the first answer: a model that is away has not attempted the lead.
+                self.kb.x("UPDATE leads SET attempts=attempts+1, updated=? WHERE id=?", (time.time(), lead["id"]))
             msg = resp.message
             content = re.sub(r"(?s)<think>.*?</think>", "", msg.content or "").strip()
             calls = msg.tool_calls or []
@@ -1735,30 +1756,56 @@ class Agent:
                 log.exception("observe failed")
                 observations = f"Observation error: {e}"
             lead = self.kb.next_lead()
-            if lead:
-                self.run_cycle("lead", lead, observations)
-                pause = CYCLE_PAUSE
-            else:
-                empty = int(self.kb.get("empty_brainstorms", "0"))
-                last = float(self.kb.get("last_brainstorm", "0"))
-                if empty >= 3 and time.time() - last < 86400:
-                    log.info("idle: knowledge exhausted; waiting for new observations")
-                    self.write_report()
-                    time.sleep(IDLE_PAUSE)
-                    continue
-                exhausted = self.run_cycle("brainstorm", None, observations)
-                self.kb.set("last_brainstorm", time.time())
-                self.kb.set("empty_brainstorms", 0 if self.cycle_new_leads else empty + 1 + int(exhausted))
-                pause = CYCLE_PAUSE
+            try:
+                if lead:
+                    self.run_cycle("lead", lead, observations)
+                else:
+                    empty = int(self.kb.get("empty_brainstorms", "0"))
+                    last = float(self.kb.get("last_brainstorm", "0"))
+                    if empty >= 3 and time.time() - last < 86400:
+                        log.info("idle: knowledge exhausted; waiting for new observations")
+                        self.write_report()
+                        time.sleep(IDLE_PAUSE)
+                        continue
+                    exhausted = self.run_cycle("brainstorm", None, observations)
+                    self.kb.set("last_brainstorm", time.time())
+                    self.kb.set("empty_brainstorms", 0 if self.cycle_new_leads else empty + 1 + int(exhausted))
+            except LLMUnavailable:
+                log.warning("cycle given up: the model does not answer; starting another")
+                time.sleep(CYCLE_PAUSE)
+                continue
             self.write_report()
             cycles += 1
             if MAX_CYCLES and cycles >= MAX_CYCLES:
                 break
-            time.sleep(pause)
+            time.sleep(CYCLE_PAUSE)
 
 
 class LLMRefused(RuntimeError):
     """The model endpoint refused the credentials or the account. A restart cannot fix that."""
+
+
+class LLMUnavailable(RuntimeError):
+    """The model answered none of the tries of one request."""
+
+
+class LLMSilent(RuntimeError):
+    """The model has answered nothing for LLM_SILENCE_LIMIT. The agent stops until somebody starts it."""
+
+
+# The exit status of an agent that stopped itself (EX_UNAVAILABLE). provision.sh has systemd leave it stopped.
+SILENT_EXIT = 69
+
+
+def leave_launchd():
+    """launchd restarts the agent on a Mac whenever it exits. This unloads it, as Stop in RateCue's Developer
+    Mode does, so it stays stopped until Start there, or the next login. launchd ends this process meanwhile."""
+    if sys.platform != "darwin" or ENV("XPC_SERVICE_NAME") != LAUNCHD_LABEL:
+        return
+    out = subprocess.run(["/bin/launchctl", "bootout", f"gui/{os.getuid()}/{LAUNCHD_LABEL}"],
+                         capture_output=True, text=True)
+    if out.returncode:
+        log.error("launchd did not unload the agent and will start it again: %s", out.stderr.strip())
 
 
 def main():
@@ -1774,6 +1821,10 @@ def main():
         log.error("Stopping: %s. Correct that and restart the agent. Waiting %d s before exit.", e, IDLE_PAUSE)
         time.sleep(IDLE_PAUSE)
         raise SystemExit(1)
+    except LLMSilent as e:
+        log.error("Stopping: %s. Start the model's server, then the agent.", e)
+        leave_launchd()
+        raise SystemExit(SILENT_EXIT)
 
 
 if __name__ == "__main__":

@@ -120,6 +120,8 @@ EnvironmentFile=/etc/streamwatch/agent.env
 ExecStart=${APP}/venv/bin/python ${APP}/agent.py
 Restart=always
 RestartSec=30
+# The agent exits with this status when its model has answered nothing for LLM_SILENCE_LIMIT. It then stays stopped.
+RestartPreventExitStatus=69
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
