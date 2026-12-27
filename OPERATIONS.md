@@ -26,6 +26,7 @@ On the Mac:
 |---|---|
 | Collector and read-only gate | `~/streamwatch/` |
 | Playback database | `~/streamwatch/streamwatch.db` |
+| The page of the week's masters, which names tracks | `~/streamwatch/masters.html` |
 | Collector log | `~/streamwatch/collector.err.log` and `collector.out.log` |
 | Collector LaunchAgent | `~/Library/LaunchAgents/com.streamwatch.collector.plist` |
 | DAC sensors, if installed | `~/streamwatch/StreamWatchSensors.app`, with its log in `sensors.err.log` |

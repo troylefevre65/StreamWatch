@@ -136,11 +136,18 @@ PLAYBACK_SCHEMA = """Playback database on the Mac (query with query_playback_db,
   ratecue_vs_decoder ('match'|'MISMATCH'|'ratecue_unknown'|'no_ratecue'|'no_decoder'),
   ls_vs_decoder ('match'|'MISMATCH'|'ls_no_depth'|'ls_none'|'no_decoder'),
   device_sample_rate_hz, device_transport, device_sample_age_s
+- track_masters (VIEW, one row per play whose master RateCue knew, after RateCue 0.11.3): playback_id, started,
+  started_local, duration, loudness (LUFS, the whole track), loudest_passage (LUFS, its loudest three seconds),
+  true_peak (dBTP), peaks_above_average, peaks_above_passage (dB), kind ('loudness_war' = -9 LUFS or louder |
+  'dynamic' = peaks 14 dB or more above the average and 8 dB or more above the loudest passage | 'other'),
+  level (what Music does to the track by itself, in percent), bits_kept (of the track's own bits, those that reach the
+  device; NULL = all), track_depth. The numbers are Music's own, as RateCue reads them in Music's log.
 - lifecycle_events: id, ts, lifecycle, kind ('start'|'render'|'report'), start_ts, sample_rate_hz, bit_depth,
   audio_format, rendition, raw_message   (Music's per-play-instance decoder lifecycle)
 - ratecue_status: id, ts, snapshot_ts, menu_title, display_rate_hz, display_depth, certainty, publication_status
   ('stale' = RateCue not running), correlated_depth, most_likely_depth, posterior24, evidence_available, conflict,
-  log_evidence_status, playback_state, rate_detection_ms, depth_detection_ms, provenance (one row per change)
+  log_evidence_status, playback_state, rate_detection_ms, depth_detection_ms, provenance, sound_check_level, bits_kept,
+  master_loudness, master_loudest_passage, master_true_peak (one row per change)
 - playback_events: id, ts, kind ('track_start'|'state'|'heartbeat'), state, duration, position, track_class
 - format_events: id, ts, source ('music.fpfs_report' priority 10 | 'coreaudio.ACAppleLosslessDecoder' 5 | 'music.AudioGroup' 4 |
   'coremedia.AudioQueue' 2 | 'music.audioCapabilities' 1), priority, sample_rate_hz, bit_depth, codec_hint, raw_message, lifecycle
