@@ -113,10 +113,14 @@ A track runs from its estimated start to the next track's. The collector notices
 
 ## Next-track prediction metrics
 
-The collector also learns private local playback transitions and a format cache
-from already-resolved tracks. When enough history exists, it predicts one and
-two track starts ahead and records queue sequence confidence, predicted rate and
-depth, the resolved outcome, and the actual format from `track_formats`.
+The collector also learns private local playback transitions and a format cache from
+already-resolved tracks. It brings the cache up to date at every track start, with the
+database locked, so it asks for the last starts alone (`TRACK_FORMATS` with a bound) and
+not the `track_formats` view, which has them all. While the database is locked nothing
+is stored, and the log is read only 8 seconds back: whatever holds the lock for longer
+than that loses records. When enough history exists, it predicts one and two track
+starts ahead and records queue sequence confidence, predicted rate and depth, the
+resolved outcome, and the actual format from `track_formats`.
 
 Music also announces formats itself, and the collector scores those announcements without any track
 identity. About a second into a track Music logs the highest eligible lossless variant of the next queue

@@ -2,6 +2,17 @@
 
 Notable changes to StreamWatch. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+On the Mac, run `mac/install.sh` again: the collector is all that changes. It makes its views anew when it starts, so the database needs nothing else.
+
+### Fixed
+
+- **A track that begins within half a minute of another no longer loses its decoder report.** At each track start the collector brought its cache of formats up to date from `track_formats`, and that view worked through every start in the database. On one Mac with 1,909 starts, a month of listening, that was 24 seconds of processor time at every start. The database was locked for as long, and the collector reads only the last 8 seconds of the log each time, so what Music logged meanwhile was never kept. A track that came and went in that time was not recorded as a play either. Of the tracks observed within 30 seconds of the one before, 2 of 89 had no decoder report in the first week and 32 of 60 from Dec 25 to 27, 2026. The cache is now brought up to date from the last starts alone, which took 0.02 seconds with the same database, and takes no longer as the database grows.
+- **`track_formats` answers about 15 times faster.** Reading all 1,909 rows took 23 seconds of processor time, and 1.6 with the change, with every row the same. SQLite read each of the 49,000 decoder records for each start, where it now goes by the time of the record. The agent asks the view in every cycle, and the gate ends a query after 20 seconds.
+
+Both were measured on a copy of that database, at the low priority the collector runs at. **The new collector has not been run on a Mac yet.** Reports that were lost do not come back.
+
 ## [0.4.0] - 2026-12-25
 
 The agent copes with a model that is away, and an update no longer leaves the collector stopped. The 67 tests pass, and one Mac with macOS 27.3.1 has had all of it in use since Dec 25, 2026: the agent since 11:44 AM, the installer and the gate since 1:22 PM. **Not seen: an agent that stopped itself after the full 4 hours, and a dedicated box with the new service file.** No camera, microphone or DAC has been used with the sensors yet.

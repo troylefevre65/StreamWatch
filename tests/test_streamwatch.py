@@ -111,6 +111,84 @@ class CollectorTests(unittest.TestCase):
                 gate.DB_PATH = old
             store.conn.close()
 
+    def store_with_starts(self, temp, count):
+        """A store with `count` tracks played one after another, with the records Music logs for each."""
+        store = collector.Store(str(pathlib.Path(temp) / f"starts-{count}.db"))
+        for number in range(count):
+            at, track = 1000.0 + 200 * number, f"track-{number}"
+            rate, depth = ((44100, 16), (96000, 24), (48000, 24))[number % 3]
+            store.insert("playback_events", ts=at + 1, kind="track_start", state="playing", persistent_id=track,
+                         duration=190.0 + number % 7, position=1.0, track_class="stream")
+            for beat in range(3):
+                store.insert("playback_events", ts=at + 60 * (beat + 1), kind="heartbeat", state="playing",
+                             persistent_id=track, duration=190.0 + number % 7, position=60.0 * (beat + 1))
+            # Music makes the next item during a track, so two items start near each other now and then.
+            for item, offset in ((track, 0.0), (f"next-{number}", 2.0 + number % 3)):
+                for kind in ("start", "render"):
+                    store.insert("lifecycle_events", ts=at + offset, lifecycle=item, kind=kind, start_ts=at + offset)
+            for report in range(4):
+                store.insert("lifecycle_events", ts=at + 0.3 + 40 * report, lifecycle=track, kind="report",
+                             start_ts=at, sample_rate_hz=rate, bit_depth=depth, audio_format="alac")
+            for source, priority in (("music.audioCapabilities", 8), ("coremedia.AudioQueue", 2)):
+                store.insert("format_events", ts=at + 0.2, source=source, priority=priority,
+                             sample_rate_hz=rate, bit_depth=depth)
+        return store
+
+    def steps(self, store, work):
+        """How many thousand steps SQLite takes for `work`. Unlike the time, that is the same on every machine."""
+        taken = [0]
+
+        def count():
+            taken[0] += 1
+
+        store.conn.set_progress_handler(count, 1000)
+        try:
+            work()
+        finally:
+            store.conn.set_progress_handler(None, 0)
+        return max(taken[0], 1)
+
+    def test_a_track_start_costs_the_same_however_many_there_were_before(self):
+        """The refresh went through every start in the database: 24 s of work at each start after a month."""
+        with tempfile.TemporaryDirectory() as temp:
+            costs = {}
+            for count in (100, 400):
+                store = self.store_with_starts(temp, count)
+                model = collector.PredictionModel(store)
+                costs[count] = self.steps(store, model._refresh_cache)
+                store.conn.close()
+            self.assertLess(costs[400], 1.5 * costs[100], costs)
+
+    def test_track_formats_reads_the_records_near_each_start_and_not_all_of_them(self):
+        """Four times the starts are four times the work, and not sixteen times."""
+        with tempfile.TemporaryDirectory() as temp:
+            costs = {}
+            for count in (100, 400):
+                store = self.store_with_starts(temp, count)
+                costs[count] = self.steps(
+                    store, lambda: store.conn.execute("SELECT * FROM track_formats").fetchall())
+                store.conn.close()
+            self.assertLess(costs[400], 7 * costs[100], costs)
+
+    def test_the_refresh_takes_from_the_last_starts_what_the_view_says_of_them(self):
+        with tempfile.TemporaryDirectory() as temp:
+            store = self.store_with_starts(temp, 100)
+            model = collector.PredictionModel(store)
+            store.conn.execute("DELETE FROM track_format_cache")
+            model._refresh_cache()
+            cached = store.conn.execute("""
+                SELECT playback_id, sample_rate_hz, bit_depth, sources FROM track_format_cache ORDER BY playback_id
+            """).fetchall()
+            viewed = store.conn.execute("""
+                SELECT playback_id, stream_sample_rate_hz, stream_bit_depth, format_sources FROM track_formats
+                WHERE playback_id IN (
+                  SELECT id FROM playback_events WHERE kind='track_start' ORDER BY id DESC LIMIT 64)
+                ORDER BY playback_id
+            """).fetchall()
+            store.conn.close()
+        self.assertEqual(len(cached), 64)
+        self.assertEqual(cached, viewed)
+
     def test_prediction_model_bootstraps_existing_private_history(self):
         with tempfile.TemporaryDirectory() as temp:
             path = pathlib.Path(temp) / "streamwatch.db"

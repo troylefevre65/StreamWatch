@@ -174,12 +174,17 @@ CREATE TABLE IF NOT EXISTS collector_health(ts REAL NOT NULL, component TEXT, me
 -- apart by duration, which is not private; a track skipped within 3 s is dropped by the same rule.
 -- stream_* prefers the decoder report, then the best other log source. None of these is independent ground truth.
 -- (SQLite cannot reference the outer row in a correlated subquery's ORDER BY, hence the window functions.)
+-- The records near a start are found by the index on their time. Left to itself SQLite reads every record for
+-- every start instead, which took 23 s with 1,900 starts: CROSS JOIN keeps the starts in the outer loop, and the
+-- + before a column keeps SQLite from building an index of its own on it.
 DROP VIEW IF EXISTS track_formats;
-CREATE VIEW track_formats AS
+CREATE VIEW track_formats AS"""
+# The view's text. {since} bounds the starts it looks at: with nothing for the view, which has them all.
+TRACK_FORMATS = """
 WITH observed AS (
   SELECT p.id, p.ts, p.duration, p.position, p.track_class, coalesce(p.duration, -1) AS track,
          p.ts - CASE WHEN p.position BETWEEN 0 AND 86400 THEN p.position ELSE 0 END AS est_start
-  FROM playback_events p WHERE p.kind = 'track_start'),
+  FROM playback_events p WHERE p.kind = 'track_start'{since}),
 neighbors AS (
   SELECT o.*, lead(o.est_start) OVER (ORDER BY o.ts) AS next_est, lead(o.track) OVER (ORDER BY o.ts) AS next_track,
          lag(o.est_start) OVER (ORDER BY o.ts) AS prev_est, lag(o.track) OVER (ORDER BY o.ts) AS prev_track
@@ -194,8 +199,8 @@ starts AS (
 dec AS (
   SELECT s.id AS pid, r.lifecycle, r.sample_rate_hz, r.bit_depth, r.audio_format, r.ts AS report_ts,
          r.start_ts, abs(r.ts - s.est_start) AS dist
-  FROM starts s JOIN lifecycle_events r
-    ON r.kind = 'report' AND r.ts BETWEEN s.est_start - 3 AND s.est_start + 8),
+  FROM starts s CROSS JOIN lifecycle_events r
+    ON +r.kind = 'report' AND r.ts BETWEEN s.est_start - 3 AND s.est_start + 8),
 dec_rank AS (
   SELECT d.*, row_number() OVER (PARTITION BY pid ORDER BY dist, report_ts DESC) AS rn,
          min(dist) OVER (PARTITION BY pid) AS mind FROM dec d),
@@ -203,9 +208,9 @@ selected_dec AS (
   SELECT * FROM dec_rank WHERE rn = 1),
 competing_starts AS (
   SELECT d.pid, e.lifecycle, e.ts
-  FROM selected_dec d JOIN lifecycle_events e
-    ON e.kind IN ('start', 'render')
-   AND abs(e.ts - d.start_ts) < 3),
+  FROM selected_dec d CROSS JOIN lifecycle_events e
+    ON +e.kind IN ('start', 'render')
+   AND e.ts > d.start_ts - 3 AND e.ts < d.start_ts + 3),
 dec_amb AS (
   SELECT c.pid,
          count(DISTINCT c.lifecycle) AS competing,
@@ -219,8 +224,8 @@ dec_amb AS (
 ls AS (
   SELECT s.id AS pid, f.sample_rate_hz, f.bit_depth, f.codec_hint,
          row_number() OVER (PARTITION BY s.id ORDER BY abs(f.ts - s.est_start)) AS rn
-  FROM starts s JOIN format_events f
-    ON f.ts BETWEEN s.est_start - 20 AND s.est_start + 20 AND f.source = 'music.audioCapabilities'),
+  FROM starts s CROSS JOIN format_events f
+    ON f.ts BETWEEN s.est_start - 20 AND s.est_start + 20 AND +f.source = 'music.audioCapabilities'),
 near AS (
   SELECT s.id AS pid, f.source, f.priority, f.sample_rate_hz, f.bit_depth, f.codec_hint,
          abs(f.ts - s.est_start) AS dist
@@ -296,7 +301,8 @@ LEFT JOIN best_sr bsr ON bsr.pid = j.id AND bsr.rn = 1
 LEFT JOIN best_bd bbd ON bbd.pid = j.id AND bbd.rn = 1
 LEFT JOIN summary sm ON sm.pid = j.id
 LEFT JOIN ratecue_status rc ON rc.id = j.rc_id
-LEFT JOIN device_state dv ON dv.id = j.dev_id;
+LEFT JOIN device_state dv ON dv.id = j.dev_id"""
+SCHEMA += TRACK_FORMATS.replace("{since}", "") + """;
 
 DROP VIEW IF EXISTS prediction_metrics;
 CREATE VIEW prediction_metrics AS
@@ -620,7 +626,13 @@ class PredictionModel:
         self.store.conn.commit()
 
     def _refresh_cache(self):
-        rows = self.store.conn.execute("""
+        # Asked at every track start, with the store locked. The view works through every start there is, longer
+        # with each day, and the loops that wait for the lock miss records meanwhile. So this takes the view's text
+        # over the last starts only: a few more than it reads, since a start is judged by the ones beside it.
+        recent = TRACK_FORMATS.replace("{since}", """ AND p.id >= (
+          SELECT min(id) FROM (
+            SELECT id FROM playback_events WHERE kind = 'track_start' ORDER BY id DESC LIMIT 72))""")
+        rows = self.store.conn.execute(f"""
             WITH recent AS (
               SELECT id
               FROM playback_events
@@ -632,7 +644,7 @@ class PredictionModel:
                    t.stream_bit_depth, t.format_sources
             FROM playback_events p
             JOIN recent ON recent.id = p.id
-            JOIN track_formats t ON t.playback_id = p.id
+            JOIN ({recent}) t ON t.playback_id = p.id
             WHERE p.persistent_id IS NOT NULL AND p.persistent_id <> ''
               AND (t.stream_sample_rate_hz IS NOT NULL OR t.stream_bit_depth IS NOT NULL)
             ORDER BY p.id
