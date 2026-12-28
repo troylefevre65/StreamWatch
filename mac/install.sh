@@ -17,6 +17,7 @@ if ! "$PY" -c 'import sqlite3' 2>/dev/null; then
 fi
 
 mkdir -p "$DEST" "$HOME/Library/LaunchAgents"
+install -m 0644 "$SRC/masters.py" "$DEST/masters.py"
 install -m 0755 "$SRC/collector.py" "$DEST/collector.py"
 install -m 0755 "$SRC/readonly_gate.py" "$DEST/readonly_gate.py"
 

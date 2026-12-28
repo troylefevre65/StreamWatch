@@ -12,6 +12,8 @@ Continuously records, into one SQLite database:
   * raw_log          - audio-related unified-log lines kept for later analysis by the agent
 The optional sensor program (sensors/, installed by install-sensors.sh) adds dac_checks. Its table is made here.
 
+It also keeps a page for the listener, masters.html: the week's loudest and most dynamic masters (masters.py).
+
 Standard library only (Python 3.9+, macOS's /usr/bin/python3). Runs as a LaunchAgent in the user's session.
 """
 import json
@@ -24,6 +26,9 @@ import sys
 import threading
 import time
 from datetime import datetime
+from pathlib import Path
+
+import masters
 
 HOME = os.path.expanduser("~/streamwatch")
 DB_PATH = os.environ.get("STREAMWATCH_DB", os.path.join(HOME, "streamwatch.db"))
@@ -48,6 +53,9 @@ RATECUE_STATUS_PATH = os.environ.get(
     "RATECUE_STATUS_PATH", os.path.expanduser("~/Library/Application Support/RateCue/menu-status.json"))
 RATECUE_INTERVAL = float(os.environ.get("STREAMWATCH_RATECUE_INTERVAL", "1"))
 RATECUE_MAX_AGE = 5.0
+MASTERS_PAGE = os.environ.get("STREAMWATCH_MASTERS_PAGE", os.path.join(HOME, "masters.html"))
+MASTERS_DAYS = float(os.environ.get("STREAMWATCH_MASTERS_DAYS", "7"))
+MASTERS_INTERVAL = 60.0
 # Partial format lines belonging to one track arrive within a few seconds (same window LosslessSwitcher uses).
 GROUP_WINDOW = 5.0
 # RateCue accepts a decoder report only within 90 s of its lifecycle's start.
@@ -94,12 +102,18 @@ CREATE INDEX IF NOT EXISTS lifecycle_events_lc ON lifecycle_events(lifecycle, ts
 
 -- RateCue menu app snapshots (~/Library/Application Support/RateCue/menu-status.json), one row per change.
 -- publication_status 'stale' rows mark RateCue not running / snapshot too old.
+-- sound_check_level is what Music does to the level of the track by itself, in percent (RateCue 0.11.0), and bits_kept
+-- how many of the track's bits reach the device then, all of them included. It is empty where RateCue does not know.
+-- master_* is how the track was mastered, before that level: LUFS of the whole, LUFS of its loudest three seconds, and
+-- its highest peak in dBTP.
+-- RateCue gives bits_kept and master_* after 0.11.3.
 CREATE TABLE IF NOT EXISTS ratecue_status(
   id INTEGER PRIMARY KEY, ts REAL NOT NULL, snapshot_ts REAL, pid INTEGER, menu_title TEXT,
   display_rate_hz REAL, display_depth INTEGER, certainty TEXT, publication_status TEXT,
   correlated_depth INTEGER, most_likely_depth INTEGER, posterior24 INTEGER, evidence_available INTEGER,
   conflict INTEGER, log_evidence_status TEXT, playback_state TEXT, rate_detection_ms INTEGER,
-  depth_detection_ms INTEGER, provenance TEXT, raw_json TEXT);
+  depth_detection_ms INTEGER, provenance TEXT, raw_json TEXT, sound_check_level INTEGER, bits_kept REAL,
+  master_loudness REAL, master_loudest_passage REAL, master_true_peak REAL);
 CREATE INDEX IF NOT EXISTS ratecue_status_ts ON ratecue_status(ts);
 
 CREATE TABLE IF NOT EXISTS playback_events(
@@ -179,8 +193,8 @@ CREATE TABLE IF NOT EXISTS collector_health(ts REAL NOT NULL, component TEXT, me
 -- + before a column keeps SQLite from building an index of its own on it.
 DROP VIEW IF EXISTS track_formats;
 CREATE VIEW track_formats AS"""
-# The view's text. {since} bounds the starts it looks at: with nothing for the view, which has them all.
-TRACK_FORMATS = """
+# The plays, for the views below. {since} bounds the starts they look at: with nothing for a view, which has them all.
+TRACK_STARTS = """
 WITH observed AS (
   SELECT p.id, p.ts, p.duration, p.position, p.track_class, coalesce(p.duration, -1) AS track,
          p.ts - CASE WHEN p.position BETWEEN 0 AND 86400 THEN p.position ELSE 0 END AS est_start
@@ -195,7 +209,9 @@ starts AS (
              n.est_start + coalesce(n.duration, 600) + 10) AS end_ts
   FROM neighbors n
   WHERE NOT (n.next_est IS NOT NULL AND abs(n.next_est - n.est_start) < 3 AND n.next_track <> n.track)
-    AND NOT (n.prev_est IS NOT NULL AND abs(n.prev_est - n.est_start) < 3 AND n.prev_track = n.track)),
+    AND NOT (n.prev_est IS NOT NULL AND abs(n.prev_est - n.est_start) < 3 AND n.prev_track = n.track))"""
+# The view's text.
+TRACK_FORMATS = TRACK_STARTS + """,
 dec AS (
   SELECT s.id AS pid, r.lifecycle, r.sample_rate_hz, r.bit_depth, r.audio_format, r.ts AS report_ts,
          r.start_ts, abs(r.ts - s.est_start) AS dist
@@ -302,7 +318,43 @@ LEFT JOIN best_bd bbd ON bbd.pid = j.id AND bbd.rn = 1
 LEFT JOIN summary sm ON sm.pid = j.id
 LEFT JOIN ratecue_status rc ON rc.id = j.rc_id
 LEFT JOIN device_state dv ON dv.id = j.dev_id"""
+# How each play was mastered, from the last thing RateCue said while the track played. A pause says nothing of it, and a
+# play is left out when RateCue had no master for it. kind goes by RateCue's own lines: 'loudness_war' is -9 LUFS or
+# louder, 'dynamic' has its highest peak 14 dB or more above its average, and 8 dB or more above its loudest three
+# seconds where those are known, both to a tenth of a dB. level is what Music did to the track, in percent. No column
+# names the track.
+TRACK_MASTERS = TRACK_STARTS + """,
+said AS (
+  SELECT s.*,
+         (SELECT r.id FROM ratecue_status r
+           WHERE r.ts BETWEEN s.est_start - 1 AND s.end_ts + 10
+             AND coalesce(r.snapshot_ts, r.ts) >= s.est_start - 1
+             AND coalesce(r.snapshot_ts, r.ts) < s.end_ts - 1
+             AND r.playback_state = 'playing'
+           ORDER BY coalesce(r.snapshot_ts, r.ts) DESC, r.id DESC LIMIT 1) AS rc_id
+  FROM starts s)
+SELECT s.id AS playback_id,
+       s.ts AS started,
+       datetime(s.ts, 'unixepoch', 'localtime') AS started_local,
+       s.duration,
+       r.master_loudness AS loudness,
+       r.master_loudest_passage AS loudest_passage,
+       r.master_true_peak AS true_peak,
+       r.master_true_peak - r.master_loudness AS peaks_above_average,
+       r.master_true_peak - r.master_loudest_passage AS peaks_above_passage,
+       CASE WHEN r.master_loudness >= -9 THEN 'loudness_war'
+            WHEN round(r.master_true_peak - r.master_loudness, 1) >= 14
+                 AND coalesce(round(r.master_true_peak - r.master_loudest_passage, 1), 8) >= 8 THEN 'dynamic'
+            ELSE 'other' END AS kind,
+       r.sound_check_level AS level,
+       r.bits_kept,
+       r.display_depth AS track_depth
+FROM said s JOIN ratecue_status r ON r.id = s.rc_id
+WHERE r.master_loudness IS NOT NULL"""
 SCHEMA += TRACK_FORMATS.replace("{since}", "") + """;
+
+DROP VIEW IF EXISTS track_masters;
+CREATE VIEW track_masters AS""" + TRACK_MASTERS.replace("{since}", "") + """;
 
 DROP VIEW IF EXISTS prediction_metrics;
 CREATE VIEW prediction_metrics AS
@@ -376,7 +428,14 @@ GROUP BY metric_date, stage;
 """
 
 # Columns added after the first release; ALTER is skipped when they already exist.
-MIGRATIONS = [("format_events", "lifecycle", "TEXT")]
+MIGRATIONS = [
+    ("format_events", "lifecycle", "TEXT"),
+    ("ratecue_status", "sound_check_level", "INTEGER"),
+    ("ratecue_status", "bits_kept", "REAL"),
+    ("ratecue_status", "master_loudness", "REAL"),
+    ("ratecue_status", "master_loudest_passage", "REAL"),
+    ("ratecue_status", "master_true_peak", "REAL"),
+]
 
 NOW_PLAYING_SCRIPT = r'''
 if application "Music" is not running then return "not_running"
@@ -399,6 +458,7 @@ end tell
 
 class Store:
     def __init__(self, path):
+        self.path = path
         os.makedirs(os.path.dirname(path), exist_ok=True)
         self.conn = sqlite3.connect(path, check_same_thread=False, timeout=30)
         self.conn.execute("PRAGMA journal_mode=WAL")
@@ -766,6 +826,10 @@ def parse_iso(text):
 
 
 def ratecue_row(snapshot):
+    def value(key):
+        given = snapshot.get(key)
+        return given if isinstance(given, (int, float)) and not isinstance(given, bool) else None
+
     rate, depth = parse_menu_title(snapshot.get("menuTitle"))
     if snapshot.get("certaintyLevel") is not None:
         # RateCue 0.2 states the displayed format as numbers; a lossy or unknown depth is null.
@@ -782,7 +846,24 @@ def ratecue_row(snapshot):
         conflict=int(bool(snapshot.get("correlationConflict"))), log_evidence_status=snapshot.get("logEvidenceStatus"),
         playback_state=snapshot.get("playbackState"), rate_detection_ms=snapshot.get("rateDetectionMilliseconds"),
         depth_detection_ms=snapshot.get("depthDetectionMilliseconds"),
-        provenance=json.dumps(snapshot.get("correlationProvenance") or []))
+        provenance=json.dumps(snapshot.get("correlationProvenance") or []),
+        sound_check_level=value("soundCheckLevel"), bits_kept=value("bitsKept"),
+        master_loudness=value("masterLoudness"), master_loudest_passage=value("masterLoudestPassage"),
+        master_true_peak=value("masterTruePeak"))
+
+
+def plays_with_their_masters(path, since):
+    """The plays since then whose master RateCue knew, with the names of the tracks. It reads through a connection of
+    its own, so that the collector goes on storing meanwhile."""
+    conn = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True, timeout=30)
+    try:
+        conn.row_factory = sqlite3.Row
+        recent = TRACK_MASTERS.replace("{since}", " AND p.ts >= :since")
+        return [dict(row) for row in conn.execute(
+            f"SELECT m.*, p.name, p.artist FROM ({recent}) m JOIN playback_events p ON p.id = m.playback_id "
+            "ORDER BY m.started", {"since": since})]
+    finally:
+        conn.close()
 
 
 def parse_log_ts(text):
@@ -867,6 +948,7 @@ class Collector:
             store.health("prediction", e)
         self.stop = threading.Event()
         self.procs = []
+        self.masters_seen = 0  # rows of ratecue_status with a master, since the start
 
     # --- unified log -------------------------------------------------------
     def log_loop(self):
@@ -1050,6 +1132,8 @@ class Collector:
                     if key != last_key:
                         self.store.insert("ratecue_status", ts=now, **row)
                         last_key = key
+                        if row["master_loudness"] is not None:
+                            self.masters_seen += 1
                 elif not fresh and last_key not in (None, "stale"):
                     self.store.insert("ratecue_status", ts=now, publication_status="stale")
                     last_key = "stale"
@@ -1057,6 +1141,24 @@ class Collector:
                 self.store.health("ratecue", e)
                 self.stop.wait(30)
             self.stop.wait(RATECUE_INTERVAL)
+
+    # --- the week's masters --------------------------------------------------
+    def masters_loop(self):
+        """Keeps the page of the week's masters, which names the tracks, for the listener at this Mac."""
+        written = None
+        while not self.stop.is_set():
+            seen = self.masters_seen
+            if seen != written:
+                written = seen
+                try:
+                    now = time.time()
+                    since = now - MASTERS_DAYS * 86400
+                    page = masters.page(plays_with_their_masters(self.store.path, since), since, now)
+                    if page is not None:
+                        masters.write(MASTERS_PAGE, page)
+                except Exception as e:
+                    self.store.health("masters", e)
+            self.stop.wait(MASTERS_INTERVAL)
 
     # --- housekeeping ------------------------------------------------------
     def prune_loop(self):
@@ -1068,7 +1170,7 @@ class Collector:
     def run(self):
         threads = [threading.Thread(target=t, daemon=True, name=t.__name__)
                    for t in (self.log_loop, self.nowplaying_loop, self.device_loop, self.ratecue_loop,
-                             self.prune_loop)]
+                             self.masters_loop, self.prune_loop)]
         for t in threads:
             t.start()
         self.store.health("collector", f"started, db={DB_PATH}")

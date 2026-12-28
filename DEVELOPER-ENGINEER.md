@@ -35,7 +35,7 @@ In the temporary single-Mac arrangement the agent runs on the Mac as the LaunchA
 
 ## The collector
 
-The collector is five threads around one SQLite database.
+The collector is six threads around one SQLite database.
 
 | Loop | Every | Reads | Writes |
 | --- | --- | --- | --- |
@@ -43,6 +43,7 @@ The collector is five threads around one SQLite database.
 | `nowplaying_loop` | 2 s | Music, through `osascript`: state, name, artist, album, persistent ID, duration, position and class | `playback_events`, and the private prediction tables |
 | `device_loop` | 10 s | `system_profiler SPAudioDataType -json` | `device_state` |
 | `ratecue_loop` | 1 s | RateCue's `~/Library/Application Support/RateCue/menu-status.json` | `ratecue_status`, one row per change |
+| `masters_loop` | 60 s, when RateCue has given a master since | The database, through a connection of its own that only reads | [`~/streamwatch/masters.html`](#the-weeks-masters) |
 | `prune_loop` | 6 h | Nothing | Deletes `raw_log` rows older than 30 days |
 
 The intervals, the lookback, the retention and the paths can be changed with `STREAMWATCH_*` environment variables; the names are at the top of the file.
@@ -90,6 +91,7 @@ A matching message is kept in `raw_log` only when it also matches a keep-list of
 | View | What it gives |
 | --- | --- |
 | `track_formats` | One row per play, with the three methods side by side. It is the agent's main source. |
+| `track_masters` | One row per play whose master RateCue knew: [how it was mastered](#the-weeks-masters), and what Music did to its level. |
 | `prediction_metrics` | Daily aggregates of the private prediction tables. It is the only way their contents cross the gate. |
 | `queue_prediction_metrics` | Per day and stage, how often Music's own notice about the next item matched its first decoder report. |
 
@@ -110,6 +112,26 @@ A track runs from its estimated start to the next track's. The collector notices
 `ratecue_vs_decoder` and `ls_vs_decoder` classify every play as `match`, `MISMATCH`, `ratecue_unknown`/`ls_no_depth`, `no_ratecue`/`ls_none` or `no_decoder`. For a lossy rendition, displaying no depth is a `match` and displaying one is a `MISMATCH`. The agent keeps a running scorecard of these classes. Each `MISMATCH`, each unknown depth that had decoder evidence, and each missing decoder report becomes a research lead. The lead names the playback, the lifecycle, the timing and the code file to examine.
 
 **The decoder report is Music's own statement, not independent ground truth.** The README's [caveats](README.md#caveats) apply to every number that comes out of this view.
+
+## The week's masters
+
+RateCue reads in Music's log how loud a track was mastered, and gives it in its snapshot after 0.11.3. [RateCue's guide](https://github.com/troylefevre65/RateCue/blob/main/DEVELOPER-ENGINEER.md#how-a-track-was-mastered) says where the numbers come from and why its lines are where they are. The collector stores five more fields of the snapshot for it, and a change of one of them alone is a new row:
+
+| Column of `ratecue_status` | In the snapshot | What it is |
+| --- | --- | --- |
+| `master_loudness` | `masterLoudness` | How loud the whole track is, in LUFS |
+| `master_loudest_passage` | `masterLoudestPassage` | How loud its loudest three seconds are, in LUFS |
+| `master_true_peak` | `masterTruePeak` | Its highest peak, in dB from full scale |
+| `sound_check_level` | `soundCheckLevel` | What Music does to the track's level by itself, in percent |
+| `bits_kept` | `bitsKept` | How many of the track's own bits reach the device then, all of them included. Empty where RateCue does not know: for a lossy track, with Music's volume below 100%, or with the device at another format than the track. |
+
+**`track_masters`** has one row for each play whose master is known, with the last of these that RateCue gave while the track played. A pause has none of them and takes nothing away. `kind` goes by RateCue's lines: `loudness_war` from −9 LUFS on, `dynamic` with the highest peak 14 dB or more above the loudness of the whole and 8 dB or more above that of the loudest passage, both to a tenth, and `other`. The view names no track, so the agent can use it.
+
+**The page,** `masters.html`, is made from the plays of the last seven days ([`mac/masters.py`](mac/masters.py)). It has the 25 loudest masters of the loudness war and the 25 dynamic ones with the most room above their average. A track that played more than once is there once, with the play that Music turned down most. The page takes the names from `playback_events`, so it is written for its owner alone to read (mode 600), and the gate serves no file. It is written anew within a minute of the next master that RateCue gives, and stands as it is while there is none.
+
+Neither gets in the way of the collector. On a copy of a month's database, with 2,021 starts and made-up masters, the page's plays took 0.01 seconds to read and the whole view 0.02.
+
+**Not seen yet:** a real week of it. No released RateCue gives the numbers.
 
 ## Next-track prediction metrics
 

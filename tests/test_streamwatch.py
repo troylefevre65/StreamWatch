@@ -9,6 +9,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import types
 import unittest
@@ -28,7 +29,9 @@ def load(name, path):
     return module
 
 
+sys.path.insert(0, str(ROOT / "mac"))  # The collector finds masters.py beside it.
 collector = load("streamwatch_collector", "mac/collector.py")
+masters = collector.masters
 gate = load("streamwatch_gate", "mac/readonly_gate.py")
 
 try:
@@ -444,6 +447,206 @@ class TrackBoundaryTests(unittest.TestCase):
         self.assertIsNone(debounce.observe(True, True, 300.0, fields))
         self.assertIsNone(debounce.observe(False, True, 302.0, later))
         self.assertFalse(debounce.holding)
+
+
+class MastersTests(unittest.TestCase):
+    """How the tracks of the week were mastered, from what RateCue said of them."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.folder = pathlib.Path(temp.name)
+        self.path = self.folder / "streamwatch.db"
+        self.store = collector.Store(str(self.path))
+        self.addCleanup(self.store.conn.close)
+
+    def start(self, ts, name, artist="The Tin Lanterns", duration=240.0):
+        return self.store.insert(
+            "playback_events", ts=ts, kind="track_start", state="playing", name=name, artist=artist, album="Wicks",
+            persistent_id=name, duration=duration, position=0.5, track_class="shared track")
+
+    def says(self, ts, loudness=None, passage=None, peak=None, level=None, bits=None, state="playing"):
+        self.store.insert(
+            "ratecue_status", ts=ts, snapshot_ts=float(int(ts)), publication_status="published", playback_state=state,
+            display_rate_hz=44100.0, display_depth=16, sound_check_level=level, bits_kept=bits,
+            master_loudness=loudness, master_loudest_passage=passage, master_true_peak=peak)
+
+    def rows(self):
+        cursor = self.store.conn.execute("SELECT * FROM track_masters ORDER BY started")
+        return [dict(zip([column[0] for column in cursor.description], row)) for row in cursor]
+
+    def test_the_numbers_come_from_ratecue_and_nothing_else_is_taken_for_one(self):
+        row = collector.ratecue_row({
+            "menuTitle": "44.1 kHz / 16-bit", "soundCheckLevel": 32, "bitsKept": 14.339, "masterLoudness": -6,
+            "masterLoudestPassage": -2.5, "masterTruePeak": 0.84375})
+        self.assertEqual((row["sound_check_level"], row["bits_kept"]), (32, 14.339))
+        self.assertEqual((row["master_loudness"], row["master_loudest_passage"], row["master_true_peak"]),
+                         (-6, -2.5, 0.84375))
+        # RateCue up to 0.11.3 gives no master, and one before 0.11.0 no level.
+        older = collector.ratecue_row({"menuTitle": "44.1 kHz / 16-bit", "masterLoudness": True, "bitsKept": "14"})
+        self.assertEqual([older[k] for k in ("sound_check_level", "bits_kept", "master_loudness",
+                                             "master_loudest_passage", "master_true_peak")], [None] * 5)
+
+    def test_a_play_has_the_master_that_ratecue_gave_while_it_played(self):
+        self.start(1000.5, "Lamp Light")
+        self.says(1000.9)  # Not known yet as the track begins.
+        self.says(1001.9, -6.0, -2.5, 0.84375, 32, 14.339)
+        self.says(1100.2, state="paused")  # A pause takes nothing away.
+        self.start(1240.5, "Slow River")
+        self.says(1240.9)
+        self.says(1241.9, -16.25, -11.5, -1.125, 100, 16)
+        self.start(1480.5, "Own Recording")  # No master is known of this one, and the one before it does not count.
+        self.says(1480.9)
+        loud, dynamic = self.rows()
+        self.assertEqual((loud["loudness"], loud["loudest_passage"], loud["true_peak"]), (-6.0, -2.5, 0.84375))
+        self.assertEqual((loud["peaks_above_average"], loud["peaks_above_passage"]), (6.84375, 3.34375))
+        self.assertEqual((loud["kind"], loud["level"], loud["bits_kept"], loud["track_depth"]),
+                         ("loudness_war", 32, 14.339, 16))
+        self.assertEqual((dynamic["kind"], dynamic["level"], dynamic["bits_kept"]), ("dynamic", 100, 16))
+
+    def test_the_lines_are_ratecues(self):
+        cases = [((-9.0, None, 0.5), "loudness_war"), ((-9.25, None, 0.5), "other"),
+                 # Loud, whatever the peaks do.
+                 ((-8.75, -5.0, 5.375), "loudness_war"),
+                 ((-14.25, -9.0, -0.25), "dynamic"), ((-14.25, -9.0, -0.3125), "other"),
+                 # As far from the average, and pressed flat where it is loud.
+                 ((-14.25, -7.75, 0.25), "dynamic"), ((-14.25, -7.5, 0.25), "other"),
+                 ((-14.25, None, 0.25), "dynamic"), ((-16.25, None, None), "other"),
+                 # To a tenth: 13.97 is 14.0 and 13.94 is 13.9, and so with 7.97 and 7.94 above the loudest passage.
+                 ((-14.0, None, -0.03125), "dynamic"), ((-14.0, None, -0.0625), "other"),
+                 ((-14.0, -7.75, 0.21875), "dynamic"), ((-14.0, -7.75, 0.1875), "other"),
+                 # A passage as loud as the peaks are high leaves nothing, and is no distance that nobody knows.
+                 ((-16.25, -1.125, -1.125), "other")]
+        for place, (numbers, _) in enumerate(cases):
+            self.start(1000.5 + 300 * place, f"Track {place}")
+            self.says(1002.0 + 300 * place, *numbers, 100)
+        self.assertEqual([row["kind"] for row in self.rows()], [kind for _, kind in cases])
+
+    def test_a_database_from_before_gets_the_columns_and_the_view(self):
+        old = self.folder / "old.db"
+        conn = sqlite3.connect(old)
+        conn.execute("CREATE TABLE ratecue_status(id INTEGER PRIMARY KEY, ts REAL NOT NULL, snapshot_ts REAL, "
+                     "display_depth INTEGER, publication_status TEXT, playback_state TEXT, raw_json TEXT)")
+        conn.execute("INSERT INTO ratecue_status(ts, display_depth) VALUES (1000.0, 16)")
+        conn.commit()
+        conn.close()
+        for _ in range(2):  # And a second start finds them there.
+            store = collector.Store(str(old))
+            self.assertEqual(store.conn.execute("SELECT count(*) FROM track_masters").fetchone(), (0,))
+            self.assertEqual(store.conn.execute(
+                "SELECT ts, display_depth, master_loudness FROM ratecue_status").fetchall(), [(1000.0, 16, None)])
+            store.conn.close()
+
+    def test_the_gate_gives_the_numbers_and_no_name(self):
+        self.start(1000.5, "Lamp Light")
+        self.says(1001.9, -6.0, -2.5, 0.84375, 32, 14.339)
+        with mock.patch.object(gate, "DB_PATH", str(self.path)):
+            given = gate.run_sql("SELECT * FROM track_masters")
+            self.assertTrue(given["ok"], given)
+            self.assertEqual(given["rows"][0][given["columns"].index("loudness")], -6.0)
+            self.assertNotIn("Lamp Light", json.dumps(given))
+            self.assertFalse(gate.run_sql("SELECT name FROM playback_events")["ok"])
+
+    def test_the_page_has_the_loudest_first_and_each_track_once(self):
+        plays = [("Lamp Light", -6.0, -2.5, 0.84375, 100, 16), ("Slow River", -16.25, -11.5, -1.125, 100, 16),
+                 ("Lamp Light", -6.0, -2.5, 0.84375, 32, 14.339), ("Tin & <Wick>", -8.25, -4.0, 0.5, 41, 14.7),
+                 ("Plain Song", -12.0, -7.0, -1.0, 63, 15.3)]
+        for place, (name, *numbers) in enumerate(plays):
+            self.start(1000.5 + 300 * place, name)
+            self.says(1002.0 + 300 * place, *numbers)
+        self.start(200.0, "Older Than That")
+        self.says(202.0, -5.0, -2.0, 1.0, 28, 14.2)
+        found = collector.plays_with_their_masters(str(self.path), 900.0)
+        self.assertEqual([play["name"] for play in found], [name for name, *_ in plays])
+        page = masters.page(found, 900.0, 3000.0)
+        self.assertIn("Different tracks with a known master: 4. Loudness war: 2.\nDynamic: 1. Neither: 1.", page)
+        self.assertLess(page.index("Lamp Light"), page.index("Tin &amp; &lt;Wick&gt;"))
+        self.assertLess(page.index("Tin &amp;"), page.index("Slow River"))
+        self.assertNotIn("Plain Song", page)
+        # Played twice, and turned down the second time: that is what it says.
+        self.assertIn("<td>−6.0</td><td>6.8</td><td>3.3</td><td>32%</td><td>14.3 of 16</td><td>2</td>", page)
+        self.assertIn("<td>−16.3</td><td>15.1</td><td>10.4</td><td>100%</td><td>all</td><td>1</td>", page)
+        self.assertIsNone(masters.page([], 900.0, 3000.0))
+
+    def test_all_of_the_bits_is_said_only_where_ratecue_gave_all_of_them(self):
+        def said(level, bits, depth=16):
+            play = {"name": "Lamp Light", "artist": "a", "loudness": -8.0, "loudest_passage": None, "true_peak": 0.5,
+                    "peaks_above_average": 8.5, "peaks_above_passage": None, "kind": "loudness_war",
+                    "level": level, "bits_kept": bits, "track_depth": depth}
+            row = masters.page([play], 0.0, 1.0).split("<tbody>")[1].split("</tr>")[0]
+            return row.split("<td>")[5:7]
+        self.assertEqual(said(32, 14.339), ["32%</td>", "14.3 of 16</td>"])
+        self.assertEqual(said(32, 16, 16), ["32%</td>", "all</td>"])  # The device has room for them.
+        self.assertEqual(said(100, 16.0), ["100%</td>", "all</td>"])
+        # Not known: a lossy track, Music's volume below 100%, a device that differs, or a level that nobody saw.
+        self.assertEqual(said(32, None, None), ["32%</td>", "—</td>"])
+        self.assertEqual(said(32, None), ["32%</td>", "—</td>"])
+        self.assertEqual(said(100, None), ["100%</td>", "—</td>"])
+        self.assertEqual(said(None, None), ["—</td>", "—</td>"])
+
+    def test_a_long_list_says_that_it_goes_on(self):
+        play = {"artist": "a", "loudest_passage": None, "true_peak": 0.5, "peaks_above_average": 8.5,
+                "peaks_above_passage": None, "kind": "loudness_war", "level": None, "bits_kept": None, "track_depth": 16}
+        page = masters.page([{**play, "name": f"Track {n}", "loudness": -8.0} for n in range(30)], 0.0, 1.0)
+        self.assertIn("The first 25 of 30.", page)
+        self.assertEqual(page.count("<tr><td>"), 25)
+        self.assertIn("<td>8.5</td><td>—</td><td>—</td><td>—</td><td>1</td>", page)
+        self.assertIn("None by the rule below.", page)
+
+    def test_the_collector_writes_it_for_this_account_alone_when_a_master_came(self):
+        page = self.folder / "masters.html"
+        now = time.time()
+        with mock.patch.object(collector, "MASTERS_PAGE", str(page)), \
+                mock.patch.object(collector, "MASTERS_INTERVAL", 0.01):
+            watcher = collector.Collector(self.store)
+            loop = threading.Thread(target=watcher.masters_loop, daemon=True)
+            loop.start()
+            time.sleep(0.1)
+            self.assertFalse(page.exists())  # Nothing is known yet, and so there is no page.
+            self.start(now - 300, "Lamp Light")
+            self.says(now - 298, -6.0, -2.5, 0.84375, 32, 14.339)
+            time.sleep(0.1)
+            self.assertFalse(page.exists())  # It goes by what the collector stored, and asks the database for nothing.
+            watcher.masters_seen += 1
+            for _ in range(200):
+                if page.exists():
+                    break
+                time.sleep(0.02)
+            watcher.stop.set()
+            loop.join(5)
+        self.assertIn("Lamp Light", page.read_text(encoding="utf-8"))
+        self.assertEqual(page.stat().st_mode & 0o777, 0o600)
+        self.assertEqual([path.name for path in self.folder.glob("*.new")], [])
+
+    def test_a_status_with_a_master_is_counted_for_the_page(self):
+        status = self.folder / "menu-status.json"
+        watcher = collector.Collector(self.store)
+        def write(**fields):
+            status.write_text(json.dumps({
+                "menuTitle": "44.1 kHz / 16-bit", "playbackState": "playing", "publicationStatus": "published",
+                "snapshotAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), **fields}))
+        def stored(count):
+            for _ in range(200):
+                if self.store.conn.execute("SELECT count(*) FROM ratecue_status").fetchone()[0] >= count:
+                    return True
+                time.sleep(0.02)
+            return False
+        with mock.patch.object(collector, "RATECUE_STATUS_PATH", str(status)), \
+                mock.patch.object(collector, "RATECUE_INTERVAL", 0.01):
+            write()
+            loop = threading.Thread(target=watcher.ratecue_loop, daemon=True)
+            loop.start()
+            self.assertTrue(stored(1))
+            self.assertEqual(watcher.masters_seen, 0)
+            time.sleep(0.02)
+            write(masterLoudness=-6, masterTruePeak=0.84375)  # A row of its own, though nothing else changed.
+            self.assertTrue(stored(2))
+            watcher.stop.set()
+            loop.join(5)
+        self.assertEqual(watcher.masters_seen, 1)
+        self.assertEqual(self.store.conn.execute(
+            "SELECT master_loudness, master_true_peak FROM ratecue_status ORDER BY id").fetchall(),
+            [(None, None), (-6.0, 0.84375)])
 
 
 class QueuePredictionTests(unittest.TestCase):
@@ -951,6 +1154,10 @@ esac
         agent_file = self.home / "Library/LaunchAgents/com.streamwatch.collector.plist"
         self.assertEqual(plistlib.loads(agent_file.read_bytes())["ProgramArguments"],
                          ["/usr/bin/python3", str(self.home / "streamwatch/collector.py")])
+        # What was installed has all that it needs beside it, and starts.
+        started = subprocess.run(
+            [sys.executable, "-c", "import collector"], cwd=self.home / "streamwatch", capture_output=True, text=True)
+        self.assertEqual(started.returncode, 0, started.stderr)
 
     def test_the_installer_says_when_the_collector_was_not_started(self):
         (self.launchd / "refuses").touch()

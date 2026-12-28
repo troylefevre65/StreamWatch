@@ -22,6 +22,7 @@ The [developer and engineer guide](DEVELOPER-ENGINEER.md) describes how these pa
 | Path | Responsibility |
 | --- | --- |
 | [`mac/collector.py`](mac/collector.py) | The always-on collector: log polling, playback observation, RateCue snapshots, device state, and the comparison views. Standard library only. |
+| [`mac/masters.py`](mac/masters.py) | The page of the week's masters, which the collector writes for the listener at the Mac. |
 | [`mac/readonly_gate.py`](mac/readonly_gate.py) | The forced SSH command: read-only SQL with private columns denied, and an allowlist of diagnostics. |
 | [`mac/sensors/`](mac/sensors) | The optional DAC sensors, in Swift: the rule in `SensorRule.swift`, the camera, microphone, Core Audio and database around it in `SensorWatch.swift`. |
 | [`llm-box/agent.py`](llm-box/agent.py) | The research agent: observation, leads, tools, findings, and proposal drafts. |
@@ -33,7 +34,7 @@ The [developer and engineer guide](DEVELOPER-ENGINEER.md) describes how these pa
 Read the [charter](CHARTER.md) and the [security model](SECURITY.md) first. In short:
 
 - StreamWatch observes. Nothing in it may control playback, write audio hardware, or set RateCue or Music preferences.
-- Track titles, artists, albums, persistent IDs, device names and raw snapshots stay in the local database. Anything the agent can read through the gate, and anything sent to a model, GitHub or a search engine, must be free of them. A new table, view or column needs a gate test.
+- Track titles, artists, albums, persistent IDs, device names and raw snapshots stay in the local database. The page of the week's masters names tracks too, and stays beside it on the Mac. Anything the agent can read through the gate, and anything sent to a model, GitHub or a search engine, must be free of them. A new table, view or column needs a gate test.
 - The camera and the microphone belong to the optional sensors alone. No picture and no sound may be stored or sent.
 - A log record, a RateCue snapshot, a device row and a DAC check each describe one thing. Do not present any of them, or a prediction, as ground truth.
 - The agent drafts proposals. It does not file issues, open pull requests, or deploy code.

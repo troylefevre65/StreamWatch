@@ -59,6 +59,16 @@ The collector also measures how well the next track's format could have been pre
 
 [The three-way comparison](DEVELOPER-ENGINEER.md#the-three-way-comparison) defines each column and class, and [next-track prediction metrics](DEVELOPER-ENGINEER.md#next-track-prediction-metrics) covers the prediction scoring.
 
+## The week's masters
+
+A record can be mastered so loud that its peaks are pressed flat, and no sample rate and no bit depth gives back what that took. RateCue calls such a track out while it plays, after 0.11.3. StreamWatch keeps what RateCue said and makes a page of the last seven days from it: the loudest masters, the ones with the most dynamics, what Music turned each of them to, and how many of its bits got through.
+
+```bash
+open ~/streamwatch/masters.html
+```
+
+**The page is for the listener at the Mac, so it names the tracks.** Only its owner can read it, and it is sent nowhere. The agent gets the numbers and no name. [The week's masters](DEVELOPER-ENGINEER.md#the-weeks-masters) in the developer guide has how it is made.
+
 ## What the agent does
 
 The agent works in cycles. It refreshes its local mirrors of the RateCue and LosslessSwitcher code, pulls the new plays and flags the disagreements, picks the highest-priority open lead, and investigates it with its tools for a bounded number of steps: read-only queries on the Mac, the mirrors, GitHub and web search. It records findings and may draft a proposal. When no leads remain it brainstorms new ones, and then idles, still watching for new plays.

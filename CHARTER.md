@@ -29,7 +29,7 @@ The collector shall:
 - measure best-effort one- and two-track sequence/format predictions while keeping persistent IDs local;
 - bound collection cost, database growth and retained raw logs;
 - degrade to unknown when an evidence source is missing, stale or ambiguous;
-- retain private metadata only in the local operator database.
+- retain private metadata only in the local operator database, and in the page of the week's masters beside it, which only the operator can read.
 
 The collector shall not:
 
@@ -82,6 +82,7 @@ No single evidence class proves end-to-end source format or bit-perfect delivery
 StreamWatch may produce:
 
 - `report.md` and scorecard summaries;
+- the page of the week's masters, for the listener at the Mac: it names tracks and does not leave the Mac;
 - SQLite findings, leads, observations and cycle records;
 - draft RateCue issue bodies in `proposals/`;
 - research notes with source links;
