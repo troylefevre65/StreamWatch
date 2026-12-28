@@ -280,9 +280,10 @@ joined AS (
              AND coalesce(r.snapshot_ts, r.ts) >= max(s.est_start - 1, s.end_ts - 3)
              AND coalesce(r.snapshot_ts, r.ts) < s.end_ts - 1
              AND +r.publication_status <> 'stale') AS rc_late,
-         -- The last state of the output device that was seen up to 15 s after the start, and before the end.
+         -- The last state of the output device that was first seen up to 15 s after the start, and before the end. One first
+         -- seen at the very end is the next track's.
          (SELECT d.id FROM device_state d
-           WHERE d.ts <= min(s.est_start + 15, s.end_ts)
+           WHERE d.ts <= s.est_start + 15 AND d.ts < s.end_ts
            ORDER BY d.ts DESC LIMIT 1) AS dev_id
   FROM starts s)
 SELECT j.id AS playback_id,
