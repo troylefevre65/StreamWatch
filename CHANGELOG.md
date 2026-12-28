@@ -4,11 +4,18 @@ Notable changes to StreamWatch. The format follows [Keep a Changelog](https://ke
 
 ## [Unreleased]
 
+### Added
+
+- **`track_formats` compares the sample rates too.** `ratecue_vs_decoder` and `ls_vs_decoder` go by the bit depth alone, and still do. So 44.1 kHz / 24-bit was a `match` for a track that Music's decoder reported at 96 kHz / 24-bit. `ratecue_rate_vs_decoder` and `ls_rate_vs_decoder` say it of the rate. The agent has both in its scorecard, and a rate that RateCue has otherwise than the decoder opens a lead as a depth does.
+- **`ratecue_format_reported` says whether Music reported what RateCue displayed for some stream around the play.** The view picks one report for each play, and Music writes more than one for some: it changes a track's rendition while it plays, and opens the former track's stream again as that one ends. So a `MISMATCH` does not say who is right, and the agent's lead now says which of the two cases it is.
+
 ### Fixed
 
+- **A lossy play is given no bit depth any more.** Music reports a lossy rendition with a rate and no depth, and `track_formats` put the depth of a record nearby in its place, which is another stream's. The next-track prediction took that depth for the track and was scored by it. On one Mac with 2,132 plays from Nov 27 to Dec 28, 2026, all 28 lossy ones had such a depth. A play without a decoder report keeps the best other source, as before.
+- **RateCue is no longer held to what it said of the next track.** Music opens the next track up to 1.5 s before this one ends, and RateCue goes with it. The view took RateCue's last word until 1 s before the end, and now until 3 s before it. On the same Mac, RateCue and the decoder report differed in depth or rate for 66 plays by the old rule and for 47 by the new one, of 1,983 that have both. Music had reported RateCue's format too for 33 of the 47. Of the other 14, 12 were skipped within 16 seconds.
 - **The page of the week's masters has the level that Music gave the track, and no longer now and then that of the next one.** Music sets the level of a station's next track a second or two before that one begins, and RateCue gives it from then on. The page took the last level RateCue had given, and the number of bits that goes with it. In the first evening with real numbers, that of Dec 27, 2026 on one Mac, that was wrong for 8 of 36 plays. A dynamic track that Music had left at 100% was on the page with 82% and 15.7 of 16 bits. Now the page has the level that RateCue gave for the longest part of the track. How the tracks were mastered was right, and so were the two lists. `track_masters`, which the agent reads, changes with it.
 
-On the Mac, run `mac/install.sh` again. What is in the database stays as it is, and the page is right from the next master on.
+On the Mac, run `mac/install.sh` again. What is in the database stays as it is: the views read the same records by the new rules, and the page is right from the next master on. An agent needs the new `agent.py` to know of the new columns.
 
 ## [0.5.0] - 2026-12-27
 

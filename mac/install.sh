@@ -70,7 +70,7 @@ Next steps on the Mac:
      (If you miss it: System Settings > Privacy & Security > Automation.)
   3. Run RateCue with "Monitor Apple Music" on, so its displayed depth is recorded next to the decoder log.
   4. Check data is arriving:
-       sqlite3 ~/streamwatch/streamwatch.db "SELECT started_local, decoder_bit_depth, ls_bit_depth, ratecue_depth,
-         ratecue_vs_decoder FROM track_formats ORDER BY playback_id DESC LIMIT 5;"
+       sqlite3 ~/streamwatch/streamwatch.db "SELECT started_local, decoder_rate_hz, decoder_bit_depth, ratecue_rate_hz,
+         ratecue_depth, ratecue_rate_vs_decoder, ratecue_vs_decoder FROM track_formats ORDER BY playback_id DESC LIMIT 5;"
        sqlite3 ~/streamwatch/streamwatch.db "SELECT * FROM collector_health ORDER BY ts DESC LIMIT 10;"
 EOF

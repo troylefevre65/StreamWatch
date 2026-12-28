@@ -187,6 +187,8 @@ CREATE TABLE IF NOT EXISTS collector_health(ts REAL NOT NULL, component TEXT, me
 -- (a start within 3 s of the next one, for a different track), and one play recorded twice. Tracks are told
 -- apart by duration, which is not private; a track skipped within 3 s is dropped by the same rule.
 -- stream_* prefers the decoder report, then the best other log source. None of these is independent ground truth.
+-- A report without a depth is a lossy rendition, which has none: a depth logged nearby is another stream's, and does
+-- not stand in for it.
 -- (SQLite cannot reference the outer row in a correlated subquery's ORDER BY, hence the window functions.)
 -- The records near a start are found by the index on their time. Left to itself SQLite reads every record for
 -- every start instead, which took 23 s with 1,900 starts: CROSS JOIN keeps the starts in the outer loop, and the
@@ -259,10 +261,12 @@ summary AS (
   FROM near GROUP BY pid),
 joined AS (
   SELECT s.*,
+         -- RateCue's last word on this track. Music opens the next one up to 1.5 s before this one ends, RateCue goes
+         -- with it, and its time is in whole seconds: so the last 3 s do not count.
          (SELECT r.id FROM ratecue_status r
            WHERE r.ts BETWEEN s.est_start - 1 AND s.end_ts + 10
              AND coalesce(r.snapshot_ts, r.ts) >= s.est_start - 1
-             AND coalesce(r.snapshot_ts, r.ts) < s.end_ts - 1
+             AND coalesce(r.snapshot_ts, r.ts) < s.end_ts - 3
            ORDER BY coalesce(r.snapshot_ts, r.ts) DESC, r.id DESC LIMIT 1) AS rc_id,
          (SELECT d.id FROM device_state d
            WHERE d.ts BETWEEN s.ts - 30 AND s.ts + 5
@@ -274,7 +278,7 @@ SELECT j.id AS playback_id,
        round(j.est_start, 3) AS est_start,
        j.duration, j.track_class,
        coalesce(dr.sample_rate_hz, bsr.sample_rate_hz) AS stream_sample_rate_hz,
-       coalesce(dr.bit_depth, bbd.bit_depth) AS stream_bit_depth,
+       CASE WHEN dr.pid IS NULL THEN bbd.bit_depth ELSE dr.bit_depth END AS stream_bit_depth,
        sm.sources AS format_sources,
        sm.hints AS codec_hints,
        dr.sample_rate_hz AS decoder_rate_hz,
@@ -306,6 +310,26 @@ SELECT j.id AS playback_id,
             WHEN dr.bit_depth IS NULL THEN CASE WHEN l.bit_depth IS NULL THEN 'match' ELSE 'MISMATCH' END
             WHEN l.bit_depth IS NULL THEN 'ls_no_depth'
             WHEN l.bit_depth = dr.bit_depth THEN 'match' ELSE 'MISMATCH' END AS ls_vs_decoder,
+       -- The two above go by the depth alone. These go by the rate, for the same rows.
+       CASE WHEN dr.sample_rate_hz IS NULL THEN 'no_decoder'
+            WHEN rc.id IS NULL OR rc.publication_status = 'stale' THEN 'no_ratecue'
+            WHEN rc.display_rate_hz IS NULL THEN 'ratecue_unknown'
+            WHEN abs(rc.display_rate_hz - dr.sample_rate_hz) < 0.5 THEN 'match'
+            ELSE 'MISMATCH' END AS ratecue_rate_vs_decoder,
+       CASE WHEN dr.sample_rate_hz IS NULL THEN 'no_decoder'
+            WHEN l.pid IS NULL THEN 'ls_none'
+            WHEN l.sample_rate_hz IS NULL THEN 'ls_no_rate'
+            WHEN abs(l.sample_rate_hz - dr.sample_rate_hz) < 0.5 THEN 'match'
+            ELSE 'MISMATCH' END AS ls_rate_vs_decoder,
+       -- 1 where Music reported what RateCue displayed for some stream around the play, 0 where for none. The report picked
+       -- above need not be the play's own: Music changes a track's rendition while it plays, and opens the former track's
+       -- stream again as that one ends. A depth that RateCue left open is not asked for.
+       CASE WHEN dr.pid IS NULL OR rc.display_rate_hz IS NULL OR rc.publication_status = 'stale' THEN NULL
+            ELSE EXISTS (SELECT 1 FROM lifecycle_events o
+                          WHERE +o.kind = 'report' AND o.ts BETWEEN j.est_start - 3 AND j.end_ts + 1
+                            AND abs(o.sample_rate_hz - rc.display_rate_hz) < 0.5
+                            AND (rc.display_depth IS NULL OR o.bit_depth = rc.display_depth))
+            END AS ratecue_format_reported,
        dv.sample_rate_hz AS device_sample_rate_hz,
        dv.transport AS device_transport,
        round(j.ts - dv.ts, 3) AS device_sample_age_s
