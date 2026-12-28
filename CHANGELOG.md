@@ -8,7 +8,7 @@ StreamWatch keeps how the tracks of the week were mastered, and no longer loses 
 
 ### Added
 
-- **A page of the week's masters,** `~/streamwatch/masters.html`: which tracks were mastered loudest, which have the most dynamics, what Music turned each of them to, and how many of its bits got through. It is for the listener at the Mac and names the tracks. Only its owner can read it, and it is sent nowhere. The numbers come from RateCue, which gives them after 0.11.3. [How it is made](DEVELOPER-ENGINEER.md#the-weeks-masters).
+- **A page of the week's masters,** `~/streamwatch/masters.html`: which tracks were mastered loudest, which have the most dynamics, what Music turned each of them to, and how many of its bits get through by RateCue's arithmetic. It is for the listener at the Mac and names the tracks. Only its owner can read it, and it is sent nowhere. The numbers come from RateCue, which gives them after 0.11.3. [How it is made](DEVELOPER-ENGINEER.md#the-weeks-masters).
 - **The view `track_masters`** has the same numbers for each play, without a name, for the agent. `ratecue_status` has five new columns for it.
 
 These have not been used with a real RateCue yet, since no released one gives the numbers.

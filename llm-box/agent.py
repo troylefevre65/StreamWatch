@@ -141,8 +141,8 @@ PLAYBACK_SCHEMA = """Playback database on the Mac (query with query_playback_db,
   true_peak (dBTP), peaks_above_average, peaks_above_passage (dB), kind ('loudness_war' = -9 LUFS or louder |
   'dynamic' = peaks 14 dB or more above the average and 8 dB or more above the loudest passage | 'other'),
   level (what Music does to the track by itself, in percent), bits_kept (of the track's own bits, those that reach the
-  device then; all of them = track_depth, NULL = not known), track_depth. The numbers are Music's own, as RateCue
-  reads them in Music's log.
+  device then, by arithmetic and not measured; all of them = track_depth, NULL = not known), track_depth. The numbers
+  are Music's own, as RateCue reads them in Music's log.
 - lifecycle_events: id, ts, lifecycle, kind ('start'|'render'|'report'), start_ts, sample_rate_hz, bit_depth,
   audio_format, rendition, raw_message   (Music's per-play-instance decoder lifecycle)
 - ratecue_status: id, ts, snapshot_ts, menu_title, display_rate_hz, display_depth, certainty, publication_status
