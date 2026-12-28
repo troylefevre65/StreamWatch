@@ -354,6 +354,8 @@ The last line of its log says `Stopping: the model at … has answered nothing f
 
 For a server that is often off for longer, raise `LLM_SILENCE_LIMIT`, or set it to `0` and the agent keeps trying.
 
+If the last line says `Stopping: the 4 cycles that MAX_CYCLES allows are done`, nothing is wrong: the agent was told to stop there, as for [a trial of another model](MODEL-SELECTION.md). Started again, it does as many more. For an agent that goes on, set `MAX_CYCLES=0` first.
+
 ### No completed cycle
 
 Check model reachability, `NO_THINK`, token budget and `LLM_TIMEOUT`. If cycles are slow though the model is quick, look at where the host's name leads: an address on which nothing answers costs `LLM_CONNECT_TIMEOUT` with every new connection, and the IPv4 address in `LLM_BASE_URL` avoids that. The first cycle is allowed to take longer when it clones repositories. A model endpoint returning chat text is not enough if it never returns a tool call.

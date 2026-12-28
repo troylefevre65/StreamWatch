@@ -14,7 +14,7 @@ Each cycle it:
 Context is rebuilt from the database every cycle, so it can run indefinitely. When every lead
 is closed it brainstorms new avenues; after repeated empty brainstorms it idles, waking up for
 new observations and re-brainstorming once a day. It stops itself when the model has answered nothing
-for LLM_SILENCE_LIMIT, and stays stopped until somebody starts it.
+for LLM_SILENCE_LIMIT, or when it has done the MAX_CYCLES it was given, and stays stopped until somebody starts it.
 """
 import base64
 import difflib
@@ -1191,7 +1191,9 @@ class Agent:
     def _write_proposal(self, pid):
         p = self.kb.db.execute("SELECT * FROM proposals WHERE id=?", (pid,)).fetchone()
         slug = re.sub(r"[^a-z0-9]+", "-", p["title"].lower()).strip("-")[:60] or "proposal"
-        path = p["path"] or os.path.join(PROPOSALS_DIR, f"{pid:03d}-{slug}.md")
+        # In this agent's own folder, whatever folder the database names. One that was copied to try another model has
+        # the paths of the agent it came from, and a revision wrote over that agent's draft.
+        path = os.path.join(PROPOSALS_DIR, os.path.basename(p["path"] or "") or f"{pid:03d}-{slug}.md")
         body = (f"<!-- title: {p['title']} -->\n**Kind:** {p['kind']} · **Priority:** p{p['priority']} · "
                 f"**Files:** {p['files'] or '-'}\n\n## Problem\n\n{p['problem']}\n\n## Proposed change\n\n{p['change']}"
                 f"\n\n## Evidence\n\n{p['evidence']}\n\n---\n_Drafted by the StreamWatch local LLM agent ({LLM_MODEL}) "
@@ -1802,8 +1804,19 @@ class Agent:
         os.replace(tmp, REPORT_PATH)
 
     # ----------------------------------------------------------------- main
+    def cycles_left(self):
+        """How many cycles MAX_CYCLES still allows, counted in the database. A service manager starts the agent again
+        whenever it ends, and a count in the process began anew each time. Once the limit is used up, or is another
+        one, it begins anew."""
+        if not MAX_CYCLES:
+            self.kb.x("DELETE FROM kv WHERE k='cycle_limit'")
+            return 0
+        limit, _, left = self.kb.get("cycle_limit", "").partition(" ")
+        return int(left) if limit == str(MAX_CYCLES) and int(left or 0) > 0 else MAX_CYCLES
+
     def run(self):
-        cycles = 0
+        """Works until it is stopped. It comes back only when it has done the MAX_CYCLES it was given."""
+        left = self.cycles_left()
         while True:
             try:
                 self.repo_notes = self.repos.sync(self.kb)
@@ -1840,9 +1853,11 @@ class Agent:
                 time.sleep(CYCLE_PAUSE)
                 continue
             self.write_report()
-            cycles += 1
-            if MAX_CYCLES and cycles >= MAX_CYCLES:
-                break
+            if MAX_CYCLES:
+                left -= 1
+                self.kb.set("cycle_limit", f"{MAX_CYCLES} {left}")
+                if left <= 0:
+                    return
             time.sleep(CYCLE_PAUSE)
 
 
@@ -1890,6 +1905,10 @@ def main():
         log.error("Stopping: %s. Start the model's server, then the agent.", e)
         leave_launchd()
         raise SystemExit(SILENT_EXIT)
+    # The service manager would start it for as many cycles more, and so on without an end.
+    log.info("Stopping: the %d cycles that MAX_CYCLES allows are done. Start the agent for as many more.", MAX_CYCLES)
+    leave_launchd()
+    raise SystemExit(SILENT_EXIT)
 
 
 if __name__ == "__main__":

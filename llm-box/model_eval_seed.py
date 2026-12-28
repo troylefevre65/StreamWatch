@@ -59,6 +59,8 @@ def seed(target):
         if missing:
             raise RuntimeError(f"Source is not a StreamWatch agent database; missing tables: {sorted(missing)}")
         db.execute("DELETE FROM leads WHERE rationale = ?", (EVAL_MARKER,))
+        # What is left of a limit of cycles is the source's, not this trial's.
+        db.execute("DELETE FROM kv WHERE k = 'cycle_limit'")
         now = time.time()
         for question in LEADS:
             db.execute(

@@ -214,8 +214,16 @@ REPORT_PATH=/Users/<mac-user>/streamwatch/model-eval/candidate-report.md
 PROPOSALS_DIR=/Users/<mac-user>/streamwatch/model-eval/candidate-proposals
 ```
 
+The candidate writes its drafts into its own `PROPOSALS_DIR` alone. A draft
+that came with the clone is revised as a copy there, under the same file name,
+and the accepted agent's file stays as it is.
+
 Keep `MAC_SSH`, `MAC_SSH_KEY`, repository configuration and search limits
-unchanged. Four cycles let the model attempt each seeded focus lead. Changes to
+unchanged. Four cycles let the model attempt each seeded focus lead. The agent
+then stops itself and stays stopped, also where launchd or systemd would start
+it again: `agent.out.log` ends with "the 4 cycles that MAX_CYCLES allows are
+done". A restart on the way, after a crash for one, goes on with what is left
+of the four. Starting the agent again allows four more. Changes to
 the environment take effect only after restarting the LaunchAgent. launchd starts
 it again only once the old one is gone, so the second line waits for that:
 

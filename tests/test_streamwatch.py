@@ -1905,6 +1905,91 @@ class AgentTests(unittest.TestCase):
             self.assertEqual(instance.kb.q(attempts, (lead["id"],))[0][0], 1)
             instance.kb.db.close()
 
+    def test_a_trial_writes_its_drafts_into_its_own_folder_alone(self):
+        # A trial works on a copy of the agent's database, which names the files of the agent it was copied from.
+        with tempfile.TemporaryDirectory() as temp:
+            home = pathlib.Path(temp)
+            def an_agent(database):
+                instance = agent.Agent.__new__(agent.Agent)
+                instance.kb, instance.cycle_lead_id = agent.KB(str(database)), None
+                return instance
+            words = ("Raise the start bound", "bug", "The bound is 15 s.", "Make it 20 s.", "Three plays.")
+            live = an_agent(home / "live.db")
+            with mock.patch.object(agent, "PROPOSALS_DIR", str(home / "live")):
+                live.t_add_proposal(*words)
+            live.kb.db.close()
+            [draft] = (home / "live").iterdir()
+            before = draft.read_text()
+
+            model_eval_seed.clone_database(str(home / "live.db"), str(home / "trial.db"))
+            model_eval_seed.seed(str(home / "trial.db"))
+            trial = an_agent(home / "trial.db")
+            with mock.patch.object(agent, "PROPOSALS_DIR", str(home / "trial")):
+                said = trial.t_add_proposal(*words[:3], "Leave it, and say why it is 15 s.", "The archived plays say otherwise.")
+                self.assertIn("Updated existing proposal #1", said)
+                # A second revision goes on with the trial's own file.
+                trial.t_add_proposal(*words[:3], "Something else altogether, for the same place.", "A play of today.")
+            [copy] = (home / "trial").iterdir()
+            self.assertEqual(copy.name, draft.name)
+            self.assertIn("Leave it, and say why it is 15 s.", copy.read_text())
+            self.assertIn("Something else altogether", copy.read_text())
+            self.assertEqual(trial.kb.q("SELECT path FROM proposals")[0][0], str(copy))
+            trial.kb.db.close()
+            self.assertEqual(draft.read_text(), before)
+            self.assertEqual([entry.name for entry in (home / "live").iterdir()], [draft.name])
+
+    def test_a_limit_of_cycles_is_counted_over_restarts(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = pathlib.Path(temp) / "agent.db"
+            def cycles(limit, *then):
+                """One start of the agent, as a service manager makes it: how many cycles it began, and whether it came back."""
+                instance = agent.Agent.__new__(agent.Agent)
+                instance.kb = agent.KB(str(path))
+                instance.repos = types.SimpleNamespace(sync=lambda kb: [])
+                instance.observe = instance.write_report = lambda: ""
+                instance.run_cycle = mock.Mock(side_effect=list(then))
+                came_back = True
+                with mock.patch.object(agent, "MAX_CYCLES", limit), mock.patch.object(agent.time, "sleep"):
+                    try:
+                        instance.run()
+                    except (KeyboardInterrupt, StopIteration):
+                        came_back = False
+                instance.kb.db.close()
+                return instance.run_cycle.call_count, came_back
+
+            # A crash in the third of four cycles: two are done, and the next start does the other two.
+            self.assertEqual(cycles(4, False, False, KeyboardInterrupt), (3, False))
+            self.assertEqual(cycles(4, *[False] * 9), (2, True))
+            # Used up. Somebody who starts it again gets as many more.
+            self.assertEqual(cycles(4, *[False] * 9), (4, True))
+            # A model that is away does no cycle, and none is counted.
+            self.assertEqual(cycles(2, agent.LLMUnavailable(), False, KeyboardInterrupt), (3, False))
+            # Another limit begins with its own number, and none is without an end and forgets what was left.
+            self.assertEqual(cycles(3, *[False] * 9), (3, True))
+            self.assertEqual(cycles(2, False, KeyboardInterrupt), (2, False))
+            self.assertEqual(cycles(0, *[False] * 9), (10, False))
+            self.assertEqual(cycles(2, *[False] * 9), (2, True))
+            # What is left of the agent's own limit is not a trial's.
+            self.assertEqual(cycles(4, False, KeyboardInterrupt), (2, False))
+            model_eval_seed.clone_database(str(path), str(pathlib.Path(temp) / "trial.db"))
+            model_eval_seed.seed(str(pathlib.Path(temp) / "trial.db"))
+            path = pathlib.Path(temp) / "trial.db"
+            self.assertEqual(cycles(4, *[False] * 9), (4, True))
+
+    def test_an_agent_that_has_done_its_cycles_is_not_restarted(self):
+        with mock.patch.object(agent, "Agent") as made, mock.patch.object(agent.logging, "basicConfig"), \
+                mock.patch.object(agent, "MAX_CYCLES", 4), mock.patch.object(agent.sys, "platform", "darwin"), \
+                mock.patch.dict(agent.os.environ, {"XPC_SERVICE_NAME": "com.streamwatch.agent"}), \
+                mock.patch.object(agent.subprocess, "run") as run:
+            run.return_value = types.SimpleNamespace(returncode=0, stdout="", stderr="")
+            made.return_value.run.return_value = None
+            with self.assertLogs("streamwatch", "INFO") as logged, self.assertRaises(SystemExit) as raised:
+                agent.main()
+        self.assertIn("the 4 cycles that MAX_CYCLES allows are done", logged.output[-1])
+        self.assertEqual(raised.exception.code, agent.SILENT_EXIT)
+        self.assertEqual([call.args[0] for call in run.call_args_list],
+                         [["/bin/launchctl", "bootout", f"gui/{os.getuid()}/com.streamwatch.agent"]])
+
     def test_an_agent_that_stops_itself_is_not_restarted(self):
         def stop(service):
             with mock.patch.object(agent, "Agent") as made, mock.patch.object(agent.logging, "basicConfig"), \
