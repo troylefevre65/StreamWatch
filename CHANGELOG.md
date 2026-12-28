@@ -6,7 +6,7 @@ Notable changes to StreamWatch. The format follows [Keep a Changelog](https://ke
 
 ### Fixed
 
-- **The page of the week's masters has the level that Music gave the track, and no longer now and then that of the next one.** Music sets the level of a station's next track a second or two before that one begins, and RateCue gives it from then on. The page took the last level RateCue had given, and the number of bits that goes with it. In the first evening with real numbers, that of Dec 27, 2026 on one Mac, that was wrong for 8 of 36 plays. A dynamic track that Music had left at 100% was on the page with 82% and 15.7 of 16 bits. Now the page has what RateCue gave for the longest part of the track. How the tracks were mastered was right, and so were the two lists. `track_masters`, which the agent reads, changes with it.
+- **The page of the week's masters has the level that Music gave the track, and no longer now and then that of the next one.** Music sets the level of a station's next track a second or two before that one begins, and RateCue gives it from then on. The page took the last level RateCue had given, and the number of bits that goes with it. In the first evening with real numbers, that of Dec 27, 2026 on one Mac, that was wrong for 8 of 36 plays. A dynamic track that Music had left at 100% was on the page with 82% and 15.7 of 16 bits. Now the page has the level that RateCue gave for the longest part of the track. How the tracks were mastered was right, and so were the two lists. `track_masters`, which the agent reads, changes with it.
 
 On the Mac, run `mac/install.sh` again. What is in the database stays as it is, and the page is right from the next master on.
 

@@ -318,24 +318,29 @@ LEFT JOIN best_bd bbd ON bbd.pid = j.id AND bbd.rn = 1
 LEFT JOIN summary sm ON sm.pid = j.id
 LEFT JOIN ratecue_status rc ON rc.id = j.rc_id
 LEFT JOIN device_state dv ON dv.id = j.dev_id"""
-# How each play was mastered, from what RateCue said for the longest part of it. Not from the last it said: Music sets the
-# level of a station's next track a second or two before that one begins, and RateCue gives it from then on. A pause says
-# nothing of it, and a play is left out when RateCue had no master for it. kind goes by RateCue's own lines:
-# 'loudness_war' is -9 LUFS or louder, 'dynamic' has its highest peak 14 dB or more above its average, and 8 dB or more
-# above its loudest three seconds where those are known, both to a tenth of a dB. level is what Music did to the track,
-# in percent. No column names the track. The plus keeps SQLite at the index of the times: without it, it makes one of its
-# own for the state and goes through every row for each play.
+# How each play was mastered, by the last thing RateCue said while the track played, and what Music did to its level, by
+# what RateCue said longest beside that master. Not by the last here too: Music sets the level of a station's next track a
+# second or two before that one begins, and RateCue gives it from then on. A pause says nothing of it, and a play is left
+# out when RateCue had no master for it at its end. kind goes by RateCue's own lines: 'loudness_war' is -9 LUFS or louder,
+# 'dynamic' has its highest peak 14 dB or more above its average, and 8 dB or more above its loudest three seconds where
+# those are known, both to a tenth of a dB. level is what Music did to the track, in percent. No column names the track.
+# The plus keeps SQLite at the index of the times: without it, it goes through every row of a state for each play.
 TRACK_MASTERS = TRACK_STARTS + """,
 said AS (
-  SELECT s.id, s.ts, s.duration, r.id AS rc_id,
-         min(s.end_ts, coalesce((SELECT min(later.ts) FROM ratecue_status later WHERE later.ts > r.ts), 1e12)) - r.ts AS held
+  SELECT s.id, s.ts, s.duration, r.id AS rc_id, r.master_loudness AS loudness, r.master_true_peak AS true_peak,
+         min(s.end_ts, coalesce((SELECT min(later.ts) FROM ratecue_status later WHERE later.ts > r.ts), 1e12))
+           - r.ts AS held,
+         first_value(r.master_loudness) OVER at_the_end AS last_loudness,
+         first_value(r.master_true_peak) OVER at_the_end AS last_true_peak
   FROM starts s CROSS JOIN ratecue_status r
   WHERE r.ts BETWEEN s.est_start - 1 AND s.end_ts + 10
     AND coalesce(r.snapshot_ts, r.ts) >= s.est_start - 1
     AND coalesce(r.snapshot_ts, r.ts) < s.end_ts - 1
-    AND +r.playback_state = 'playing'),
+    AND +r.playback_state = 'playing'
+  WINDOW at_the_end AS (PARTITION BY s.id ORDER BY coalesce(r.snapshot_ts, r.ts) DESC, r.id DESC)),
 longest AS (
-  SELECT said.*, row_number() OVER (PARTITION BY id ORDER BY held DESC, rc_id DESC) AS place FROM said)
+  SELECT said.*, row_number() OVER (PARTITION BY id ORDER BY held DESC, rc_id DESC) AS place FROM said
+  WHERE loudness = last_loudness AND true_peak IS last_true_peak)
 SELECT s.id AS playback_id,
        s.ts AS started,
        datetime(s.ts, 'unixepoch', 'localtime') AS started_local,
@@ -353,7 +358,7 @@ SELECT s.id AS playback_id,
        r.bits_kept,
        r.display_depth AS track_depth
 FROM longest s JOIN ratecue_status r ON r.id = s.rc_id
-WHERE s.place = 1 AND r.master_loudness IS NOT NULL"""
+WHERE s.place = 1"""
 SCHEMA += TRACK_FORMATS.replace("{since}", "") + """;
 
 DROP VIEW IF EXISTS track_masters;
