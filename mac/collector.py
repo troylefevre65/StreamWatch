@@ -318,11 +318,12 @@ LEFT JOIN best_bd bbd ON bbd.pid = j.id AND bbd.rn = 1
 LEFT JOIN summary sm ON sm.pid = j.id
 LEFT JOIN ratecue_status rc ON rc.id = j.rc_id
 LEFT JOIN device_state dv ON dv.id = j.dev_id"""
-# How each play was mastered, from the last thing RateCue said while the track played. A pause says nothing of it, and a
-# play is left out when RateCue had no master for it. kind goes by RateCue's own lines: 'loudness_war' is -9 LUFS or
-# louder, 'dynamic' has its highest peak 14 dB or more above its average, and 8 dB or more above its loudest three
-# seconds where those are known, both to a tenth of a dB. level is what Music did to the track, in percent. No column
-# names the track.
+# How each play was mastered, from what RateCue said for the longest part of it. Not from the last it said: Music sets the
+# level of a station's next track a second or two before that one begins, and RateCue gives it from then on. A pause says
+# nothing of it, and a play is left out when RateCue had no master for it. kind goes by RateCue's own lines:
+# 'loudness_war' is -9 LUFS or louder, 'dynamic' has its highest peak 14 dB or more above its average, and 8 dB or more
+# above its loudest three seconds where those are known, both to a tenth of a dB. level is what Music did to the track,
+# in percent. No column names the track.
 TRACK_MASTERS = TRACK_STARTS + """,
 said AS (
   SELECT s.*,
@@ -331,7 +332,8 @@ said AS (
              AND coalesce(r.snapshot_ts, r.ts) >= s.est_start - 1
              AND coalesce(r.snapshot_ts, r.ts) < s.end_ts - 1
              AND r.playback_state = 'playing'
-           ORDER BY coalesce(r.snapshot_ts, r.ts) DESC, r.id DESC LIMIT 1) AS rc_id
+           ORDER BY min(s.end_ts, coalesce((SELECT min(later.ts) FROM ratecue_status later WHERE later.ts > r.ts), 1e12)) - r.ts DESC,
+                    r.id DESC LIMIT 1) AS rc_id
   FROM starts s)
 SELECT s.id AS playback_id,
        s.ts AS started,
