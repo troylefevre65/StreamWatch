@@ -2,7 +2,7 @@
 
 Notable changes to StreamWatch. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.5.0] - 2026-12-27
 
 StreamWatch keeps how the tracks of the week were mastered, and no longer loses the reports of tracks that follow each other quickly. On the Mac, run `mac/install.sh` again: the collector is all that changes there. It adds what the database lacks when it starts. An agent needs the new `agent.py` to know of the new view.
 
@@ -11,7 +11,7 @@ StreamWatch keeps how the tracks of the week were mastered, and no longer loses 
 - **A page of the week's masters,** `~/streamwatch/masters.html`: which tracks were mastered loudest, which have the most dynamics, what Music turned each of them to, and how many of its bits get through by RateCue's arithmetic. It is for the listener at the Mac and names the tracks. Only its owner can read it, and it is sent nowhere. The numbers come from RateCue, which gives them after 0.11.3. [How it is made](DEVELOPER-ENGINEER.md#the-weeks-masters).
 - **The view `track_masters`** has the same numbers for each play, without a name, for the agent. `ratecue_status` has five new columns for it.
 
-These have not been used with a real RateCue yet, since no released one gives the numbers.
+These have not been used with a real RateCue yet. The first released one that gives the numbers is 0.11.4, of the same day.
 
 ### Fixed
 
@@ -115,6 +115,7 @@ Works with RateCue 0.2.0 and earlier.
 
 First public release: the collector, the read-only SSH gate, the research agent, the three-way comparison, and best-effort sequence prediction metrics.
 
+[0.5.0]: https://github.com/troylefevre65/StreamWatch/releases/tag/v0.5.0
 [0.4.0]: https://github.com/troylefevre65/StreamWatch/releases/tag/v0.4.0
 [0.3.0]: https://github.com/troylefevre65/StreamWatch/releases/tag/v0.3.0
 [0.2.1]: https://github.com/troylefevre65/StreamWatch/releases/tag/v0.2.1
