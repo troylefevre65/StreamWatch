@@ -131,7 +131,7 @@ RateCue reads in Music's log how loud a track was mastered, and gives it in its 
 
 Neither gets in the way of the collector. On a copy of a month's database, with 2,021 starts and made-up masters, the page's plays took 0.01 seconds to read and the whole view 0.02.
 
-**Seen on one Mac** with macOS 27.3.1 and Music 1.7.3, since RateCue 0.11.4, the first that gives the numbers, was installed there at 8:59 PM on Dec 27, 2026. The page came a minute and a half later. In the 80 minutes to 10:19 PM there were 36 plays, all but one of them a station's, four of the loudness war and eight dynamic. The masters were those of Music's log, and so were the levels of the longest part. By the last that RateCue gave, eight of the 36 had the level of the track after them, and so it was on the page of 0.5.0. **Not seen yet:** a whole week of it.
+**Seen on one Mac** with macOS 27.3.1 and Music 1.7.3, since RateCue 0.11.4, the first that gives the numbers, was installed there at 8:59 PM on Dec 27, 2026. The page came a minute and a half later. In the 80 minutes to 10:19 PM there were 36 plays, all but one of them a station's, four of the loudness war and eight dynamic. The masters were those of Music's log, and so were the levels of the longest part, but for the track in which 0.11.4 was installed: of that one it knew the master from then on alone. By the last that RateCue gave, eight of the 36 had the level of the track after them, and so it was on the page of 0.5.0. **Not seen yet:** a whole week of it.
 
 ## Next-track prediction metrics
 
