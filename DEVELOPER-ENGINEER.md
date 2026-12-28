@@ -123,7 +123,7 @@ RateCue reads in Music's log how loud a track was mastered, and gives it in its 
 | `master_loudest_passage` | `masterLoudestPassage` | How loud its loudest three seconds are, in LUFS |
 | `master_true_peak` | `masterTruePeak` | Its highest peak, in dB from full scale |
 | `sound_check_level` | `soundCheckLevel` | What Music does to the track's level by itself, in percent |
-| `bits_kept` | `bitsKept` | How many of the track's own bits reach the device then. Empty when that is all of them. |
+| `bits_kept` | `bitsKept` | How many of the track's own bits reach the device then, all of them included. Empty where RateCue does not know: for a lossy track, with Music's volume below 100%, or with the device at another format than the track. |
 
 **`track_masters`** has one row for each play whose master is known, with the last of these that RateCue gave while the track played. A pause has none of them and takes nothing away. `kind` goes by RateCue's lines: `loudness_war` from −9 LUFS on, `dynamic` with the highest peak 14 dB or more above the loudness of the whole and 8 dB or more above that of the loudest passage, both to a tenth, and `other`. The view names no track, so the agent can use it.
 

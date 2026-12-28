@@ -494,7 +494,7 @@ class MastersTests(unittest.TestCase):
         self.says(1100.2, state="paused")  # A pause takes nothing away.
         self.start(1240.5, "Slow River")
         self.says(1240.9)
-        self.says(1241.9, -16.25, -11.5, -1.125, 100)
+        self.says(1241.9, -16.25, -11.5, -1.125, 100, 16)
         self.start(1480.5, "Own Recording")  # No master is known of this one, and the one before it does not count.
         self.says(1480.9)
         loud, dynamic = self.rows()
@@ -502,7 +502,7 @@ class MastersTests(unittest.TestCase):
         self.assertEqual((loud["peaks_above_average"], loud["peaks_above_passage"]), (6.84375, 3.34375))
         self.assertEqual((loud["kind"], loud["level"], loud["bits_kept"], loud["track_depth"]),
                          ("loudness_war", 32, 14.339, 16))
-        self.assertEqual((dynamic["kind"], dynamic["level"], dynamic["bits_kept"]), ("dynamic", 100, None))
+        self.assertEqual((dynamic["kind"], dynamic["level"], dynamic["bits_kept"]), ("dynamic", 100, 16))
 
     def test_the_lines_are_ratecues(self):
         cases = [((-9.0, None, 0.5), "loudness_war"), ((-9.25, None, 0.5), "other"),
@@ -548,7 +548,7 @@ class MastersTests(unittest.TestCase):
             self.assertFalse(gate.run_sql("SELECT name FROM playback_events")["ok"])
 
     def test_the_page_has_the_loudest_first_and_each_track_once(self):
-        plays = [("Lamp Light", -6.0, -2.5, 0.84375, 100, None), ("Slow River", -16.25, -11.5, -1.125, 100, None),
+        plays = [("Lamp Light", -6.0, -2.5, 0.84375, 100, 16), ("Slow River", -16.25, -11.5, -1.125, 100, 16),
                  ("Lamp Light", -6.0, -2.5, 0.84375, 32, 14.339), ("Tin & <Wick>", -8.25, -4.0, 0.5, 41, 14.7),
                  ("Plain Song", -12.0, -7.0, -1.0, 63, 15.3)]
         for place, (name, *numbers) in enumerate(plays):
@@ -567,6 +567,22 @@ class MastersTests(unittest.TestCase):
         self.assertIn("<td>−6.0</td><td>6.8</td><td>3.3</td><td>32%</td><td>14.3 of 16</td><td>2</td>", page)
         self.assertIn("<td>−16.3</td><td>15.1</td><td>10.4</td><td>100%</td><td>all</td><td>1</td>", page)
         self.assertIsNone(masters.page([], 900.0, 3000.0))
+
+    def test_all_of_the_bits_is_said_only_where_ratecue_gave_all_of_them(self):
+        def said(level, bits, depth=16):
+            play = {"name": "Lamp Light", "artist": "a", "loudness": -8.0, "loudest_passage": None, "true_peak": 0.5,
+                    "peaks_above_average": 8.5, "peaks_above_passage": None, "kind": "loudness_war",
+                    "level": level, "bits_kept": bits, "track_depth": depth}
+            row = masters.page([play], 0.0, 1.0).split("<tbody>")[1].split("</tr>")[0]
+            return row.split("<td>")[5:7]
+        self.assertEqual(said(32, 14.339), ["32%</td>", "14.3 of 16</td>"])
+        self.assertEqual(said(32, 16, 16), ["32%</td>", "all</td>"])  # The device has room for them.
+        self.assertEqual(said(100, 16.0), ["100%</td>", "all</td>"])
+        # Not known: a lossy track, Music's volume below 100%, a device that differs, or a level that nobody saw.
+        self.assertEqual(said(32, None, None), ["32%</td>", "—</td>"])
+        self.assertEqual(said(32, None), ["32%</td>", "—</td>"])
+        self.assertEqual(said(100, None), ["100%</td>", "—</td>"])
+        self.assertEqual(said(None, None), ["—</td>", "—</td>"])
 
     def test_a_long_list_says_that_it_goes_on(self):
         play = {"artist": "a", "loudest_passage": None, "true_peak": 0.5, "peaks_above_average": 8.5,

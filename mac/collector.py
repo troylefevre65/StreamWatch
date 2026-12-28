@@ -103,8 +103,9 @@ CREATE INDEX IF NOT EXISTS lifecycle_events_lc ON lifecycle_events(lifecycle, ts
 -- RateCue menu app snapshots (~/Library/Application Support/RateCue/menu-status.json), one row per change.
 -- publication_status 'stale' rows mark RateCue not running / snapshot too old.
 -- sound_check_level is what Music does to the level of the track by itself, in percent (RateCue 0.11.0), and bits_kept
--- how many of the track's bits reach the device then, where that is fewer than all. master_* is how the track was
--- mastered, before that level: LUFS of the whole, LUFS of its loudest three seconds, and its highest peak in dBTP.
+-- how many of the track's bits reach the device then, all of them included. It is empty where RateCue does not know.
+-- master_* is how the track was mastered, before that level: LUFS of the whole, LUFS of its loudest three seconds, and
+-- its highest peak in dBTP.
 -- RateCue gives bits_kept and master_* after 0.11.3.
 CREATE TABLE IF NOT EXISTS ratecue_status(
   id INTEGER PRIMARY KEY, ts REAL NOT NULL, snapshot_ts REAL, pid INTEGER, menu_title TEXT,

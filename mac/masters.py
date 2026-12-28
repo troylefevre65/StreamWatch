@@ -42,17 +42,22 @@ def _day(ts):
     return f"{at:%b} {at.day}, {at.year}"
 
 
+def _bits(row):
+    """What reached the device of a track's bits. "All" only where RateCue gave all of them: none given is not known."""
+    kept, depth = row["bits_kept"], row["track_depth"]
+    if kept is None or depth is None:
+        return "—"
+    return "all" if kept >= depth else f"{number(kept)} of {depth}"
+
+
 def _table(rows):
     lines = []
     for row in rows:
-        bits = "all" if row["bits_kept"] is None else f"{number(row['bits_kept'])} of {row['track_depth']}"
-        if row["level"] is None:
-            bits = "—"
         lines.append(
             f"<tr><td>{html.escape(str(row['name'] or '—'))}<small>{html.escape(str(row['artist'] or ''))}</small></td>"
             f"<td>{number(row['loudness'])}</td><td>{number(row['peaks_above_average'])}</td>"
             f"<td>{number(row['peaks_above_passage'])}</td>"
-            f"<td>{'—' if row['level'] is None else str(row['level']) + '%'}</td><td>{bits}</td><td>{row['plays']}</td></tr>")
+            f"<td>{'—' if row['level'] is None else str(row['level']) + '%'}</td><td>{_bits(row)}</td><td>{row['plays']}</td></tr>")
     return ("<table><thead><tr><th>Track</th><th>LUFS</th><th>Peaks above average, dB</th>"
             "<th>Peaks above loudest passage, dB</th><th>Music plays it at</th><th>Bits that get through</th>"
             "<th>Plays</th></tr></thead><tbody>" + "".join(lines) + "</tbody></table>")
@@ -96,7 +101,8 @@ Dynamic: {len(dynamic)}. Neither: {len(found) - len(loud) - len(dynamic)}.</p>
 pressed out of its peaks does not come back.</p>
 <p><b>Dynamic:</b> the highest peak stands 14 dB or more above the average, and 8 dB or more above the loudest three
 seconds. No standard draws these lines. They are RateCue's.</p>
-<p><b>Bits that get through:</b> how many of the track's own reach the device, as Music's level leaves them.</p>
+<p><b>Bits that get through:</b> how many of the track's own reach the device, as Music's level leaves them. A dash stands
+where RateCue does not know, as for a lossy track or with Music's volume below 100%.</p>
 <p>The numbers are Music's own, which RateCue reads in Music's log. This page is made on this Mac and is sent nowhere.</p>
 </footer></body></html>
 """
