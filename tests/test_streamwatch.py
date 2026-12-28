@@ -504,6 +504,67 @@ class MastersTests(unittest.TestCase):
                          ("loudness_war", 32, 14.339, 16))
         self.assertEqual((dynamic["kind"], dynamic["level"], dynamic["bits_kept"]), ("dynamic", 100, 16))
 
+    def levels(self):
+        return [(row["loudness"], row["level"], row["bits_kept"]) for row in self.rows()]
+
+    def test_a_play_has_the_level_it_had_for_the_longest_part(self):
+        # As on Dec 27, 2026: Music sets the level of the station's next track before that one begins, and RateCue has
+        # it from then on, beside the master of the track that is ending.
+        self.start(1000.5, "Slow River")
+        self.says(1002.1, -17.0, -14.25, -0.25, 100, 16)
+        self.says(1238.4, -17.0, -14.25, -0.25, 82, 15.7)
+        self.start(1240.5, "Lamp Light")
+        self.says(1240.7, -14.25, -11.25, -0.125, 82, 16)
+        self.says(1478.9, -14.25, -11.25, -0.125, 100, None)
+        # A station's first track after a song put next begins at full level, and is turned down a moment later.
+        self.start(1480.5, "Tin Wick")
+        self.says(1480.8, -9.0, -7.5, -0.75, 100, 24)
+        self.says(1481.9, -9.0, -7.5, -0.75, 45, 22.8)
+        self.start(1720.5, "Plain Song")
+        self.says(1720.9)
+        self.assertEqual(self.levels(), [(-17.0, 100, 16), (-14.25, 82, 16), (-9.0, 45, 22.8)])
+
+    def test_what_ratecue_said_counts_to_the_end_of_the_play_and_no_longer(self):
+        self.start(1000.5, "Slow River")
+        self.says(1002.1, -17.0, -14.25, -0.25, 100, 16)
+        self.says(1238.4, -17.0, -14.25, -0.25, 82, 15.7)
+        self.start(1240.5, "Lamp Light")  # RateCue was closed just then, and its last word stands for the night.
+        self.says(30000.0)
+        self.assertEqual(self.levels(), [(-17.0, 100, 16)])
+
+    def test_a_master_known_for_the_shorter_part_alone_counts(self):
+        # As where RateCue was updated while the track played.
+        self.start(1000.5, "Slow River")
+        self.says(1000.9)
+        self.says(1150.0, -6.0, -2.5, 0.84375, 32, 14.339)
+        self.start(1240.5, "Lamp Light")
+        self.says(1240.9)
+        self.assertEqual(self.levels(), [(-6.0, 32, 14.339)])
+
+    def test_the_last_word_on_a_track_is_not_of_the_one_after_it(self):
+        # RateCue's word on the level of the next track, a second before that begins, is within its play by the clock.
+        self.start(1000.5, "Slow River")
+        self.says(1002.1, -17.0, -14.25, -0.25, 100, 16)
+        self.says(1239.3, -17.0, -14.25, -0.25, 82, 15.7)
+        self.start(1240.5, "Own Recording")  # Music has no master of this one.
+        self.says(1240.9, level=82)
+        self.assertEqual(self.levels(), [(-17.0, 100, 16)])
+        # Two tracks as loud as each other, and the second is skipped before its own master has stood as long.
+        self.start(2000.5, "Tin Wick")
+        self.says(2001.0, -10.5, -8.5, 0.875, 53, 16)
+        self.says(2239.3, -10.5, -8.5, 0.875, 46, 14.9)
+        self.start(2240.5, "Lamp Light")
+        self.says(2241.5, -10.5, -6.5, 0.0, 47, 16)
+        self.start(2243.5, "Plain Song")
+        self.says(2243.9)
+        self.assertEqual(self.levels()[1:], [(-10.5, 53, 16), (-10.5, 47, 16)])
+
+    def test_the_track_that_plays_now_has_the_level_it_is_at(self):
+        self.start(1000.5, "Slow River")
+        self.says(1000.9, -9.0, -7.5, -0.75, 100, 16)
+        self.says(1002.0, -9.0, -7.5, -0.75, 45, 16)
+        self.assertEqual(self.levels(), [(-9.0, 45, 16)])
+
     def test_the_lines_are_ratecues(self):
         cases = [((-9.0, None, 0.5), "loudness_war"), ((-9.25, None, 0.5), "other"),
                  # Loud, whatever the peaks do.

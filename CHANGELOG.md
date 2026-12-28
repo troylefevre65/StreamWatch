@@ -2,6 +2,14 @@
 
 Notable changes to StreamWatch. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- **The page of the week's masters has the level that Music gave the track, and no longer now and then that of the next one.** Music sets the level of a station's next track a second or two before that one begins, and RateCue gives it from then on. The page took the last level RateCue had given, and the number of bits that goes with it. In the first evening with real numbers, that of Dec 27, 2026 on one Mac, that was wrong for 8 of 36 plays. A dynamic track that Music had left at 100% was on the page with 82% and 15.7 of 16 bits. Now the page has the level that RateCue gave for the longest part of the track. How the tracks were mastered was right, and so were the two lists. `track_masters`, which the agent reads, changes with it.
+
+On the Mac, run `mac/install.sh` again. What is in the database stays as it is, and the page is right from the next master on.
+
 ## [0.5.0] - 2026-12-27
 
 StreamWatch keeps how the tracks of the week were mastered, and no longer loses the reports of tracks that follow each other quickly. On the Mac, run `mac/install.sh` again: the collector is all that changes there. It adds what the database lacks when it starts. An agent needs the new `agent.py` to know of the new view.
@@ -11,7 +19,7 @@ StreamWatch keeps how the tracks of the week were mastered, and no longer loses 
 - **A page of the week's masters,** `~/streamwatch/masters.html`: which tracks were mastered loudest, which have the most dynamics, what Music turned each of them to, and how many of its bits get through by RateCue's arithmetic. It is for the listener at the Mac and names the tracks. Only its owner can read it, and it is sent nowhere. The numbers come from RateCue, which gives them after 0.11.3. [How it is made](DEVELOPER-ENGINEER.md#the-weeks-masters).
 - **The view `track_masters`** has the same numbers for each play, without a name, for the agent. `ratecue_status` has five new columns for it.
 
-These have not been used with a real RateCue yet. The first released one that gives the numbers is 0.11.4, of the same day.
+These had not been used with a real RateCue when 0.5.0 was released. The first that gives the numbers is 0.11.4, of the same day. Seen since, from 9:00 PM that evening on one Mac: the page, both of its lists, and masters that are those of Music's log.
 
 ### Fixed
 
