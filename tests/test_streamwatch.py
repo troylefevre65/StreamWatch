@@ -372,6 +372,21 @@ class DeviceStateTests(unittest.TestCase):
         self.state(1010.3, 1400.0, 96000.0)
         self.assertEqual(self.plays(1000.0, 1008.0), [(None, None), (96000.0, -2.3)])
 
+    def test_a_state_first_seen_as_the_next_track_begins_is_that_tracks_alone(self):
+        self.state(1008.0, 1018.0, 96000.0)
+        self.assertEqual(self.plays(1000.0, 1008.0), [(None, None), (96000.0, 0.0)])
+
+    def test_a_play_keeps_what_was_seen_in_it_when_the_next_one_changes_the_device(self):
+        self.state(1004.0, 1004.0, 44100.0)
+        self.state(1008.0, 1018.0, 96000.0)
+        self.assertEqual(self.plays(1000.0, 1008.0), [(44100.0, -4.0), (96000.0, 0.0)])
+
+    def test_a_change_up_to_fifteen_seconds_into_a_play_is_that_plays(self):
+        self.state(1015.0, 1190.0, 96000.0)
+        self.state(1215.1, 1400.0, 44100.0)
+        # Fifteen seconds still count, and what was first seen after them does not.
+        self.assertEqual(self.plays(1000.0, 1200.0), [(96000.0, -15.0), (None, None)])
+
     def test_a_state_from_before_its_end_was_kept_counts_for_half_a_minute(self):
         self.state(975.0, None, 44100.0)
         self.state(1208.0, None, 96000.0)
