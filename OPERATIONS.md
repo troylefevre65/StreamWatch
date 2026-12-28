@@ -59,7 +59,7 @@ After starting playback, check one row:
 ```bash
 sqlite3 -header ~/streamwatch/streamwatch.db \
   "SELECT playback_id, started_local, decoder_rate_hz, decoder_bit_depth,
-          ratecue_rate_hz, ratecue_depth, ratecue_vs_decoder
+          ratecue_rate_hz, ratecue_depth, ratecue_rate_vs_decoder, ratecue_vs_decoder
    FROM track_formats ORDER BY playback_id DESC LIMIT 5;"
 ```
 

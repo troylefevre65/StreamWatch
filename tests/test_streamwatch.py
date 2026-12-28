@@ -338,10 +338,17 @@ class TrackBoundaryTests(unittest.TestCase):
         )
 
     @staticmethod
-    def snapshot(store, ts, depth, status="published"):
+    def snapshot(store, ts, depth, status="published", rate=44100.0):
         store.insert(
             "ratecue_status", ts=ts + 0.6, snapshot_ts=float(int(ts)), menu_title="title",
-            display_rate_hz=44100.0, display_depth=depth, publication_status=status,
+            display_rate_hz=rate, display_depth=depth, publication_status=status,
+        )
+
+    @staticmethod
+    def capabilities(store, ts, rate, depth):
+        store.insert(
+            "format_events", ts=ts, source="music.audioCapabilities", priority=2, sample_rate_hz=rate,
+            bit_depth=depth, raw_message="audioCapabilities",
         )
 
     @staticmethod
@@ -409,6 +416,99 @@ class TrackBoundaryTests(unittest.TestCase):
             self.assertEqual(rows[lossy_shown]["ratecue_vs_decoder"], "MISMATCH")
             self.assertEqual(rows[lossy_blank]["ratecue_vs_decoder"], "match")
             self.assertEqual(rows[silent]["ratecue_vs_decoder"], "no_decoder")
+            store.conn.close()
+
+    def test_a_lossy_play_is_given_no_depth_of_another_stream(self):
+        with tempfile.TemporaryDirectory() as temp:
+            store = collector.Store(str(pathlib.Path(temp) / "streamwatch.db"))
+            lossy = self.start(store, 1000.5, 0.5, 240.0, "lossy")
+            silent = self.start(store, 1240.5, 0.5, 200.0, "no report")
+            self.report(store, 1000.0, "A|I/AAA.01", None, rate=48000.0)
+            self.capabilities(store, 1003.0, 44100.0, 24)       # Another stream's, 3 s after the start.
+            self.capabilities(store, 1242.0, 44100.0, 24)
+            # The next track was predicted to have the depth that a record nearby had.
+            for playback in (lossy, silent):
+                store.insert(
+                    "prediction_events", predicted_at=990.0, anchor_playback_id=playback, horizon=1,
+                    from_persistent_id="before", predicted_persistent_id="this", predicted_rate_hz=48000.0,
+                    predicted_bit_depth=24, transition_observations=1, sequence_confidence=1.0, outcome="hit",
+                    resolved_playback_id=playback, resolved_at=1000.0,
+                )
+            rows = {row["playback_id"]: row for row in self.rows(store)}
+            self.assertEqual((rows[lossy]["stream_sample_rate_hz"], rows[lossy]["stream_bit_depth"]), (48000.0, None))
+            # Without a report of Music's decoder the record nearby is the best there is.
+            self.assertEqual((rows[silent]["stream_sample_rate_hz"], rows[silent]["stream_bit_depth"]), (44100.0, 24))
+            metrics = store.conn.execute(
+                "SELECT sum(rate_hits), sum(rate_misses), sum(depth_hits), sum(depth_misses) FROM prediction_metrics")
+            # The lossy play counts for the rate alone.
+            self.assertEqual(metrics.fetchone(), (1, 1, 1, 0))
+            store.conn.close()
+
+    def test_the_rates_are_compared_apart_from_the_depths(self):
+        with tempfile.TemporaryDirectory() as temp:
+            store = collector.Store(str(pathlib.Path(temp) / "streamwatch.db"))
+            other = self.start(store, 1000.5, 0.5, 240.0, "another rate")
+            same = self.start(store, 1240.5, 0.5, 200.0, "the same rate")
+            unknown = self.start(store, 1440.5, 0.5, 210.0, "no rate")
+            silent = self.start(store, 1650.5, 0.5, 180.0, "no report")
+            self.report(store, 1000.0, "A|I/AAA.01", 24, rate=96000.0)
+            self.report(store, 1240.0, "B|I/BBB.01", 24, rate=96000.0)
+            self.report(store, 1440.0, "C|I/CCC.01", 24, rate=96000.0)
+            for at, rate in ((1001.0, 44100.0), (1241.0, 96000.0), (1441.0, None), (1651.0, 44100.0)):
+                self.snapshot(store, at, 24, rate=rate)
+                self.capabilities(store, at, rate, 24)
+            rows = {row["playback_id"]: row for row in self.rows(store)}
+
+            def said(playback):
+                return tuple(rows[playback][column] for column in (
+                    "ratecue_vs_decoder", "ratecue_rate_vs_decoder", "ls_vs_decoder", "ls_rate_vs_decoder"))
+            self.assertEqual(said(other), ("match", "MISMATCH", "match", "MISMATCH"))
+            self.assertEqual(said(same), ("match", "match", "match", "match"))
+            self.assertEqual(said(unknown), ("match", "ratecue_unknown", "match", "ls_no_rate"))
+            self.assertEqual(said(silent), ("no_decoder", "no_decoder", "no_decoder", "no_decoder"))
+            self.assertEqual([rows[each]["ratecue_format_reported"] for each in (other, same, unknown, silent)],
+                             [0, 1, None, None])
+            store.conn.close()
+
+    def test_a_format_that_music_reported_for_another_stream_of_the_play_is_told(self):
+        with tempfile.TemporaryDirectory() as temp:
+            store = collector.Store(str(pathlib.Path(temp) / "streamwatch.db"))
+            stepped = self.start(store, 1000.5, 0.5, 240.0, "a rendition changed while it played")
+            depth = self.start(store, 1240.5, 0.5, 200.0, "that rate with another depth")
+            late = self.start(store, 1440.5, 0.5, 210.0, "its own report came at its end")
+            open_depth = self.start(store, 1650.5, 0.5, 180.0, "a depth that RateCue left open")
+            self.report(store, 1000.0, "A|I/AAA.01", 24, rate=48000.0)
+            self.report(store, 1015.8, "A|I/AAA.02", 24, rate=96000.0)
+            self.snapshot(store, 1016.0, 24, rate=96000.0)
+            self.report(store, 1240.0, "B|I/BBB.01", 16)
+            self.report(store, 1260.0, "B|I/BBB.02", 16, rate=48000.0)
+            self.snapshot(store, 1261.0, 24, rate=48000.0)
+            # The former track's stream was opened again as that one ended, and is the report nearest to the start.
+            self.report(store, 1438.6, "B|I/BBB.03", 16)
+            self.snapshot(store, 1441.0, 24, rate=192000.0)
+            self.report(store, 1649.8, "C|I/CCC.01", 24, rate=192000.0)
+            self.report(store, 1650.0, "D|I/DDD.01", 24, rate=96000.0)
+            self.snapshot(store, 1651.0, None, "priorOnly", rate=96000.0)
+            rows = {row["playback_id"]: row for row in self.rows(store)}
+            self.assertEqual([rows[each]["ratecue_rate_vs_decoder"] for each in (stepped, depth, late, open_depth)],
+                             ["MISMATCH", "MISMATCH", "MISMATCH", "match"])
+            self.assertEqual([rows[each]["ratecue_format_reported"] for each in (stepped, depth, late, open_depth)],
+                             [1, 0, 1, 1])
+            store.conn.close()
+
+    def test_what_ratecue_says_of_the_next_track_early_is_not_this_ones(self):
+        with tempfile.TemporaryDirectory() as temp:
+            store = collector.Store(str(pathlib.Path(temp) / "streamwatch.db"))
+            first = self.start(store, 1000.5, 0.5, 240.0, "first")
+            self.start(store, 1240.8, 0.5, 200.0, "second")
+            self.report(store, 1000.0, "A|I/AAA.01", 16)
+            self.snapshot(store, 1001.2, 16)
+            # Music opens the second track 1.5 s before the first one ends at 1240.3, and RateCue shows it at once.
+            self.report(store, 1238.8, "B|I/BBB.01", 24, rate=96000.0)
+            self.snapshot(store, 1238.9, 24, rate=96000.0)
+            row = next(row for row in self.rows(store) if row["playback_id"] == first)
+            self.assertEqual((row["ratecue_rate_hz"], row["ratecue_depth"]), (44100.0, 16))
+            self.assertEqual((row["ratecue_vs_decoder"], row["ratecue_rate_vs_decoder"]), ("match", "match"))
             store.conn.close()
 
     def test_previous_track_shown_with_the_new_position_is_not_a_play_of_its_own(self):
@@ -1079,7 +1179,8 @@ class GateTests(unittest.TestCase):
             gate.DB_PATH = str(path)
             try:
                 result = gate.run_sql(
-                    "SELECT playback_id, ratecue_vs_decoder FROM track_formats LIMIT 5"
+                    "SELECT playback_id, ratecue_vs_decoder, ratecue_rate_vs_decoder, ls_rate_vs_decoder, "
+                    "ratecue_format_reported FROM track_formats LIMIT 5"
                 )
                 self.assertTrue(result["ok"], result.get("error"))
                 self.assertEqual(result["rows"], [])
@@ -1864,6 +1965,48 @@ class AgentTests(unittest.TestCase):
             self.assertIn("1 new track(s)", instance.observe())
             self.assertEqual(instance.kb.get("obs_watermark"), "1")
             self.assertEqual(instance.kb.q("SELECT count(*) FROM observations")[0][0], 1)
+            instance.kb.db.close()
+
+    def test_observe_tells_a_rate_that_differs_and_calls_a_lossy_play_lossy(self):
+        # The depth agrees in the first two and the rate does not: Music reported RateCue's format for another stream around
+        # the first, and for none around the second. The third is lossy.
+        first = {
+            "playback_id": 1, "est_start": 1000.0, "duration": 200.0, "mac_now": 9000.0,
+            "stream_sample_rate_hz": 48000.0, "stream_bit_depth": 24, "decoder_rate_hz": 48000.0, "decoder_bit_depth": 24,
+            "ratecue_title": "96k / 24", "ratecue_rate_hz": 96000.0, "ratecue_depth": 24,
+            "ratecue_vs_decoder": "match", "ratecue_rate_vs_decoder": "MISMATCH", "ratecue_format_reported": 1,
+            "ls_vs_decoder": "match", "ls_rate_vs_decoder": "MISMATCH",
+        }
+        second = dict(first, playback_id=2, est_start=1200.0, ratecue_title="192k / 24", ratecue_rate_hz=192000.0,
+                      ratecue_format_reported=0)
+        third = dict(first, playback_id=3, est_start=1400.0, stream_bit_depth=None, decoder_bit_depth=None,
+                     ratecue_title="48k / lossy", ratecue_rate_hz=48000.0, ratecue_depth=None,
+                     ratecue_rate_vs_decoder="match", ls_vs_decoder="ls_none", ls_rate_vs_decoder="ls_none")
+        with tempfile.TemporaryDirectory() as temp:
+            instance = agent.Agent.__new__(agent.Agent)
+            instance.kb = agent.KB(str(pathlib.Path(temp) / "agent.db"))
+            instance.mac = mock.Mock()
+            instance.mac.enabled = True
+            instance.mac.call.return_value = {
+                "ok": True, "columns": list(first), "rows": [[row[c] for c in first] for row in (first, second, third)]}
+            instance.observe_predictions = mock.Mock(return_value="none")
+            instance.observe_dac_checks = mock.Mock(return_value="")
+            seen = instance.observe()
+            self.assertIn("decoder 48000.0 Hz / 24-bit, RateCue '96k / 24' (depth match, rate MISMATCH)", seen)
+            self.assertIn("decoder 48000.0 Hz / lossy, RateCue '48k / lossy' (depth match, rate match)", seen)
+            self.assertEqual([row["flags"] for row in instance.kb.q("SELECT flags FROM observations ORDER BY playback_id")],
+                             ["RC_RATE_MISMATCH,LS_RATE_MISMATCH"] * 2 + [""])
+            leads = [row["question"] for row in instance.kb.q("SELECT question FROM leads ORDER BY id")]
+            asked = [lead for lead in leads if lead.startswith("RateCue displayed")]
+            self.assertEqual(len(asked), 2)
+            self.assertIn("for playback_id 1, but Music's decoder report said 48000.0 Hz / 24-bit", asked[0])
+            self.assertIn("Music reported RateCue's format too, for another stream around this play", asked[0])
+            self.assertIn("Music reported RateCue's format for no stream around this play", asked[1])
+            self.assertTrue(any(lead.startswith("Observed a 48000 Hz / lossy stream for playback_id 3") for lead in leads))
+            self.assertFalse(any("None-bit" in lead or "?-bit" in lead for lead in leads))
+            scorecard = instance.scorecard()
+            self.assertIn("RateCue vs decoder, bit depth: match 3\n", scorecard)
+            self.assertIn("RateCue vs decoder, sample rate: MISMATCH 2, match 1\n", scorecard)
             instance.kb.db.close()
 
     def test_proposal_command_quotes_the_title_for_the_shell(self):

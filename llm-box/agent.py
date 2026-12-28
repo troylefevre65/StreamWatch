@@ -122,7 +122,7 @@ SEED_LEADS = [
 PLAYBACK_SCHEMA = """Playback database on the Mac (query with query_playback_db, read-only SQLite; timestamps are unix seconds):
 - track_formats (VIEW, one row per observed track start; compares three methods for the same play):
   playback_id, started, started_local, est_start (= observed time - player position), duration, track_class,
-  stream_sample_rate_hz, stream_bit_depth (decoder report, else best other log source),
+  stream_sample_rate_hz, stream_bit_depth (decoder report, else best other log source; no depth for a lossy report),
   format_sources, codec_hints,
   decoder_rate_hz, decoder_bit_depth, decoder_audio_format, decoder_lifecycle, decoder_start_offset_s,
   decoder_report_delay_s, decoder_competing (lifecycles starting within 3 s of the selected one), decoder_competing_depths
@@ -132,9 +132,15 @@ PLAYBACK_SCHEMA = """Playback database on the Mac (query with query_playback_db,
   ls_rate_hz, ls_bit_depth, ls_codec_hint      -- LosslessSwitcher's method: nearest 'audioCapabilities' line (+/-20 s)
   ratecue_title, ratecue_rate_hz, ratecue_depth, ratecue_publication, ratecue_posterior24, ratecue_log_status,
   ratecue_depth_ms                              -- the last RateCue snapshot taken while this track was current
-                                                -- (between its est_start and the next track's est_start)
+                                                -- (from its est_start to 3 s before the next track's est_start)
   ratecue_vs_decoder ('match'|'MISMATCH'|'ratecue_unknown'|'no_ratecue'|'no_decoder'),
-  ls_vs_decoder ('match'|'MISMATCH'|'ls_no_depth'|'ls_none'|'no_decoder'),
+  ls_vs_decoder ('match'|'MISMATCH'|'ls_no_depth'|'ls_none'|'no_decoder'),      -- these two compare the bit depth alone
+  ratecue_rate_vs_decoder ('match'|'MISMATCH'|'ratecue_unknown'|'no_ratecue'|'no_decoder'),
+  ls_rate_vs_decoder ('match'|'MISMATCH'|'ls_no_rate'|'ls_none'|'no_decoder'),  -- these two compare the sample rate
+  ratecue_format_reported (1|0|NULL)            -- 1 = Music reported what RateCue displayed for some stream from 3 s before
+                                                -- the play to its end. A MISMATCH can then come from the report picked here:
+                                                -- Music changes a track's rendition while it plays, and opens the former
+                                                -- track's stream again as that one ends. lifecycle_events has every report.
   device_sample_rate_hz, device_transport, device_sample_age_s
 - track_masters (VIEW, one row per play whose master RateCue knew, after RateCue 0.11.3): playback_id, started,
   started_local, duration, loudness (LUFS, the whole track), loudest_passage (LUFS, its loudest three seconds),
@@ -837,6 +843,11 @@ def fetch_public_url(url):
 OBSERVE_BATCH = 200
 
 
+def depth_words(rate, depth):
+    """A decoder report's depth as a person reads it. Music reports a lossy rendition with a rate and no depth."""
+    return f"{depth}-bit" if depth else "lossy" if rate else "?-bit"
+
+
 def settled_tracks(rows):
     """Drops the newest track while it may still be playing. Its row changes until it ends: the decoder
     report, the audioCapabilities line and RateCue's last display all arrive after the start. A row read
@@ -1341,6 +1352,7 @@ class Agent:
             sr, bd, dev = r.get("stream_sample_rate_hz"), r.get("stream_bit_depth"), r.get("device_sample_rate_hz")
             dec_sr, dec_bd = r.get("decoder_rate_hz"), r.get("decoder_bit_depth")
             rc, lsv = r.get("ratecue_vs_decoder"), r.get("ls_vs_decoder")
+            rc_rate, ls_rate = r.get("ratecue_rate_vs_decoder"), r.get("ls_rate_vs_decoder")
             if sr is None:
                 flags.append("no_format")
                 missing += 1
@@ -1350,22 +1362,33 @@ class Agent:
                 flags.append("RC_MISMATCH")
             elif rc == "ratecue_unknown" and dec_bd:
                 flags.append("RC_UNKNOWN")
+            if rc_rate == "MISMATCH":
+                flags.append("RC_RATE_MISMATCH")
             if lsv == "MISMATCH":
                 flags.append("LS_MISMATCH")
+            if ls_rate == "MISMATCH":
+                flags.append("LS_RATE_MISMATCH")
             if (r.get("decoder_competing") or 0) > 1:
                 flags.append("AMBIGUOUS")
             self.kb.x("INSERT OR REPLACE INTO observations(playback_id, ts, data, flags) VALUES(?,?,?,?)",
                       (r["playback_id"], r.get("started"), json.dumps(r), ",".join(flags)))
             track = f"playback_id {r['playback_id']}"
-            decoder = (f"Music's decoder report said {dec_sr} Hz / {dec_bd}-bit (lifecycle {r.get('decoder_lifecycle')}, "
+            decoder = (f"Music's decoder report said {dec_sr} Hz / {depth_words(dec_sr, dec_bd)} "
+                       f"(lifecycle {r.get('decoder_lifecycle')}, "
                        f"start offset {r.get('decoder_start_offset_s')} s, report delay {r.get('decoder_report_delay_s')} s, "
                        f"competing lifecycles {r.get('decoder_competing')} {r.get('decoder_competing_depths') or ''})")
-            if "RC_MISMATCH" in flags and self.kb.get(f"rc_mismatch:{dec_sr}|{dec_bd}|{r.get('ratecue_depth')}|{today}") is None:
-                self.kb.set(f"rc_mismatch:{dec_sr}|{dec_bd}|{r.get('ratecue_depth')}|{today}", r["playback_id"])
+            differed = f"rc_mismatch:{dec_sr}|{dec_bd}|{r.get('ratecue_rate_hz')}|{r.get('ratecue_depth')}|{today}"
+            if ("RC_MISMATCH" in flags or "RC_RATE_MISMATCH" in flags) and self.kb.get(differed) is None:
+                self.kb.set(differed, r["playback_id"])
+                elsewhere = {
+                    1: "Music reported RateCue's format too, for another stream around this play: find out first, from every "
+                       "report in lifecycle_events, which stream was the play's own. If it was not RateCue's: ",
+                    0: "Music reported RateCue's format for no stream around this play. ",
+                }.get(r.get("ratecue_format_reported"), "")
                 self.kb.add_lead(
                     f"RateCue displayed '{r.get('ratecue_title')}' (publication {r.get('ratecue_publication')}, log "
-                    f"status {r.get('ratecue_log_status')}) for {track}, but {decoder}. Why did RateCue's selector "
-                    f"disagree, and what change in Sources/RateCuePlatform/DecoderLifecycle.swift would prevent it?",
+                    f"status {r.get('ratecue_log_status')}) for {track}, but {decoder}. {elsewhere}Why did RateCue's "
+                    f"selector disagree, and what change in Sources/RateCuePlatform/DecoderLifecycle.swift would prevent it?",
                     "RateCue vs decoder mismatch observed", 5, force=True)
             if "RC_UNKNOWN" in flags and self.kb.get(f"rc_unknown:{today}") is None:
                 self.kb.set(f"rc_unknown:{today}", r["playback_id"])
@@ -1385,14 +1408,16 @@ class Agent:
             if sr and self.kb.get(f"combo:{combo}") is None:
                 self.kb.set(f"combo:{combo}", r["playback_id"])
                 self.kb.add_lead(
-                    f"Observed a {sr:g} Hz / {bd or '?'}-bit stream for playback_id {r['playback_id']} while "
+                    f"Observed a {sr:g} Hz / {depth_words(dec_sr, bd)} stream for playback_id {r['playback_id']} while "
                     f"a {r.get('device_transport') or 'unknown-transport'} device ran at {dev or '?'} Hz. "
                     f"Is this reported format the true source format, "
                     f"and what happens to it on the way to the device?", "new format/device combination observed",
                     4 if "resampled?" in flags else 3, force=True)
             lines.append(f"#{r['playback_id']} {r.get('started_local')}: "
-                         f"decoder {dec_sr or '?'}/{dec_bd or '?'}, RateCue '{r.get('ratecue_title') or '-'}' ({rc}), "
-                         f"LS {r.get('ls_rate_hz') or '?'}/{r.get('ls_bit_depth') or '?'} ({lsv}), device "
+                         f"decoder {dec_sr or '?'} Hz / {depth_words(dec_sr, dec_bd)}, RateCue "
+                         f"'{r.get('ratecue_title') or '-'}' (depth {rc}, rate {rc_rate}), "
+                         f"LS {r.get('ls_rate_hz') or '?'}/{r.get('ls_bit_depth') or '?'} (depth {lsv}, rate {ls_rate}), "
+                         f"device "
                          f"{r.get('device_transport') or 'unknown transport'} @ {dev or '?'} Hz {' '.join(flags)}")
         self.kb.set("obs_watermark", rows[-1]["playback_id"])
         if missing:
@@ -1428,8 +1453,10 @@ class Agent:
             f"depth {row['depth_hits'] or 0}/{row['depth_misses'] or 0})"
             for row in prediction_counts
         ) or "no resolved predictions yet"
-        return (f"RateCue vs decoder: {counts('ratecue_vs_decoder')}\n"
-                f"LosslessSwitcher method vs decoder: {counts('ls_vs_decoder')}\n"
+        return (f"RateCue vs decoder, bit depth: {counts('ratecue_vs_decoder')}\n"
+                f"RateCue vs decoder, sample rate: {counts('ratecue_rate_vs_decoder')}\n"
+                f"LosslessSwitcher method vs decoder, bit depth: {counts('ls_vs_decoder')}\n"
+                f"LosslessSwitcher method vs decoder, sample rate: {counts('ls_rate_vs_decoder')}\n"
                 f"Best-effort next-track prediction (hit/miss; correct/incorrect): {predictions}")
 
     # ---------------------------------------------------------------- cycle
@@ -1710,8 +1737,10 @@ class Agent:
             out.append("\n### Recent disagreements\n")
             for o in flagged:
                 d = json.loads(o["data"])
+                depth = depth_words(d.get("decoder_rate_hz"), d.get("decoder_bit_depth"))
                 out.append(f"- #{d.get('playback_id')} {d.get('started_local')}: decoder "
-                           f"{d.get('decoder_rate_hz')}/{d.get('decoder_bit_depth')}, RateCue '{d.get('ratecue_title')}', "
+                           f"{d.get('decoder_rate_hz') or '?'} Hz / {depth}, "
+                           f"RateCue '{d.get('ratecue_title')}', "
                            f"LS {d.get('ls_rate_hz')}/{d.get('ls_bit_depth')} — {o['flags']}")
         out.append("\n## Findings\n")
         topic = None
@@ -1726,8 +1755,9 @@ class Agent:
         out.append("\n## Latest observations\n")
         for o in kb.q("SELECT data, flags FROM observations ORDER BY playback_id DESC LIMIT 25"):
             d = json.loads(o["data"])
+            depth = depth_words(d.get("decoder_rate_hz"), d.get("decoder_bit_depth"))
             out.append(f"- {d.get('started_local')} playback_id {d.get('playback_id')}: decoder "
-                       f"{d.get('decoder_rate_hz') or '?'} Hz / {d.get('decoder_bit_depth') or '?'}-bit; RateCue "
+                       f"{d.get('decoder_rate_hz') or '?'} Hz / {depth}; RateCue "
                        f"'{d.get('ratecue_title') or '-'}'; LS {d.get('ls_rate_hz') or '?'}/{d.get('ls_bit_depth') or '?'}; "
                        f"device {d.get('device_transport') or 'unknown transport'} @ "
                        f"{d.get('device_sample_rate_hz') or '?'} Hz {o['flags'] or ''}")

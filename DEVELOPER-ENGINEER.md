@@ -109,7 +109,20 @@ For each track start, the `track_formats` view on the Mac puts three answers sid
 
 A track runs from its estimated start to the next track's. The collector notices a track change up to a poll late, so its own observation time is not the boundary: scoring by it credits the next track's first, still-unknown RateCue snapshot to the track that just ended. An earlier version of the view did that, and reported 194 of 427 plays as `ratecue_unknown` and 6 as `MISMATCH` over two days in which RateCue had never published a wrong lossless depth and had ended 139 of 399 plays without one. Two kinds of row are not plays of their own and are left out: Music showing the previous track with the new position for a moment at a boundary, and one play recorded twice.
 
-`ratecue_vs_decoder` and `ls_vs_decoder` classify every play as `match`, `MISMATCH`, `ratecue_unknown`/`ls_no_depth`, `no_ratecue`/`ls_none` or `no_decoder`. For a lossy rendition, displaying no depth is a `match` and displaying one is a `MISMATCH`. The agent keeps a running scorecard of these classes. Each `MISMATCH`, each unknown depth that had decoder evidence, and each missing decoder report becomes a research lead. The lead names the playback, the lifecycle, the timing and the code file to examine.
+What RateCue displays in a play's last three seconds is left out. Music opens the next track up to 1.5 s before this one ends, RateCue goes with it, and its snapshot's time is in whole seconds.
+
+`stream_sample_rate_hz` and `stream_bit_depth` are the decoder report's, and those of the best other log source for a play without one. A report without a depth leaves the depth empty: a depth logged nearby is another stream's.
+
+Two pairs of columns classify every play as `match`, `MISMATCH`, not known (`ratecue_unknown`, `ls_no_depth`, `ls_no_rate`), `no_ratecue`/`ls_none` or `no_decoder`:
+
+| Compared | RateCue | LosslessSwitcher's method |
+|---|---|---|
+| The bit depth alone | `ratecue_vs_decoder` | `ls_vs_decoder` |
+| The sample rate alone | `ratecue_rate_vs_decoder` | `ls_rate_vs_decoder` |
+
+For a lossy rendition, displaying no depth is a `match` and displaying one is a `MISMATCH`. The agent keeps a running scorecard of these classes. Each depth or rate that RateCue has otherwise than the decoder, each unknown depth that had decoder evidence, and each missing decoder report becomes a research lead. The lead names the playback, the lifecycle, the timing and the code file to examine.
+
+**A `MISMATCH` says that the two differ, and not which of them is right.** The view picks one report for a play, the one nearest its start, and Music writes more than one for some plays. It changes a track's rendition while the track plays. It also opens the former track's stream again as that one ends, and that report can be the nearest. So `ratecue_format_reported` is 1 where Music reported what RateCue displayed for some stream from 3 s before the play to its end, and 0 where it did so for none. The lead says which it was. On one Mac with 2,132 plays from Nov 27 to Dec 28, 2026, the two differed in depth or rate for 47 of the 1,983 that have both. For 33 of those Music had reported RateCue's format too.
 
 **The decoder report is Music's own statement, not independent ground truth.** The README's [caveats](README.md#caveats) apply to every number that comes out of this view.
 
@@ -249,7 +262,7 @@ The gate cannot give a shell, write a file, read an arbitrary preference domain,
 ### How the agent runs
 
 1. **Sync.** It refreshes the git mirrors (at most hourly) and notes new RateCue commits.
-2. **Observe.** It pulls new rows from `track_formats`, updates the scorecard, and flags `RC_MISMATCH`, `RC_UNKNOWN`, `LS_MISMATCH`, `AMBIGUOUS` (competing lifecycles), `no_format` and `resampled?` (stream rate differs from device rate). Flagged plays and new format/device combinations become leads automatically. It also counts the outcomes in `dac_checks`, where there are any, and opens one lead for each pair of rates the DAC's lights and Core Audio disagreed on.
+2. **Observe.** It pulls new rows from `track_formats`, updates the scorecard, and flags `RC_MISMATCH`, `RC_UNKNOWN` and `LS_MISMATCH` by the bit depth, `RC_RATE_MISMATCH` and `LS_RATE_MISMATCH` by the sample rate, `AMBIGUOUS` (competing lifecycles), `no_format` and `resampled?` (stream rate differs from device rate). Flagged plays and new format/device combinations become leads automatically, except where only LosslessSwitcher's method has another rate. It also counts the outcomes in `dac_checks`, where there are any, and opens one lead for each pair of rates the DAC's lights and Core Audio disagreed on.
 3. **Investigate.** It picks the highest-priority open lead. The LLM gets a brief: scorecard, new observations, existing proposals, findings so far, searches already run, recently closed leads, and the focus lead. It then works with its tools for up to `MAX_STEPS` steps, recording findings, drafting proposals and spawning follow-up leads.
 4. **Close.** It marks the lead `done` or `dead_end`. A lead still open after 4 attempts is closed automatically.
 5. **Exhaustion.** When no leads remain, it brainstorms new avenues. After 3 brainstorms that produce nothing new, it idles: it keeps watching for new observations and brainstorms again once a day.

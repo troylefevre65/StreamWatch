@@ -137,7 +137,7 @@ The proposals and the scorecard appear at the top of `report.md`.
 5. Play a track. When macOS asks whether python3/osascript may control **Music**, click **Allow**.
 6. Check that data is arriving:
    ```bash
-   sqlite3 -header ~/streamwatch/streamwatch.db "SELECT playback_id, decoder_rate_hz, decoder_bit_depth, ratecue_title, ratecue_vs_decoder, ls_vs_decoder FROM track_formats ORDER BY playback_id DESC LIMIT 5;"
+   sqlite3 -header ~/streamwatch/streamwatch.db "SELECT playback_id, decoder_rate_hz, decoder_bit_depth, ratecue_title, ratecue_vs_decoder, ratecue_rate_vs_decoder FROM track_formats ORDER BY playback_id DESC LIMIT 5;"
    ```
 
 The agent's key is locked to `readonly_gate.py` (`command=...,restrict` in `authorized_keys`). It can only:
@@ -210,8 +210,8 @@ To enable code search, create a [fine-grained token](https://github.com/settings
 ## Caveats
 
 - **The decoder report is not ground truth.** It is what Music says it decoded. Whether the device receives it bit-perfect depends on the device's rate and Core Audio, which the `resampled?` flag and the device seed lead cover.
-- **The view mirrors RateCue's selector only approximately.** It takes the decoder report nearest a track's start, from 3 s before it to 8 s after. It does not reproduce RateCue's lifecycle tracker: the 0.75 s by which the nearest lifecycle must beat a differing one, its retries or its rate-change rules. A `MISMATCH` is a lead to investigate, not proof of a RateCue bug. The agent is told to check the code before proposing a change.
-- **RateCue's snapshot is sampled once per second** and recorded only when it changes. A snapshot older than RateCue's five-second contract is stale. `ratecue_*` is the state in effect one second before the next track started.
+- **The view mirrors RateCue's selector only approximately.** It takes the decoder report nearest a track's start, from 3 s before it to 8 s after. It does not reproduce RateCue's lifecycle tracker: the 0.75 s by which the nearest lifecycle must beat a differing one, its retries or its rate-change rules. Nor is the report nearest the start always the play's own: Music changes a track's rendition while it plays, and opens the former track's stream again as that one ends. `ratecue_format_reported` says whether Music reported what RateCue displayed for some stream around the play. A `MISMATCH` is a lead to investigate, not proof of a RateCue bug. The agent is told to check the code before proposing a change.
+- **RateCue's snapshot is sampled once per second** and recorded only when it changes. A snapshot older than RateCue's five-second contract is stale. `ratecue_*` is the state in effect three seconds before the next track started: Music opens that one up to 1.5 seconds early, RateCue goes with it, and its snapshot's time is in whole seconds.
 - **Apple can change these log formats in any macOS release.** `raw_log` keeps matching Music log messages from StreamWatch's bounded audio-format predicate for 30 days, so changes can be investigated after the fact. It is not a copy of the entire Music log.
 - **DuckDuckGo rate-limits automated queries.** The block is IP-wide. The agent treats it as a cooldown and works on Mac-side and repository evidence in the meantime. If it stays blocked for long periods, set `SEARCH_FALLBACK=ddgs`.
 - **`device_state` is polled every 10 seconds**, so short rate changes can be missed. Track comparisons only accept a sample from at most 30 seconds before the play (or five seconds after).
