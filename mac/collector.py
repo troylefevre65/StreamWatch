@@ -323,18 +323,19 @@ LEFT JOIN device_state dv ON dv.id = j.dev_id"""
 # nothing of it, and a play is left out when RateCue had no master for it. kind goes by RateCue's own lines:
 # 'loudness_war' is -9 LUFS or louder, 'dynamic' has its highest peak 14 dB or more above its average, and 8 dB or more
 # above its loudest three seconds where those are known, both to a tenth of a dB. level is what Music did to the track,
-# in percent. No column names the track.
+# in percent. No column names the track. The plus keeps SQLite at the index of the times: without it, it makes one of its
+# own for the state and goes through every row for each play.
 TRACK_MASTERS = TRACK_STARTS + """,
 said AS (
-  SELECT s.*,
-         (SELECT r.id FROM ratecue_status r
-           WHERE r.ts BETWEEN s.est_start - 1 AND s.end_ts + 10
-             AND coalesce(r.snapshot_ts, r.ts) >= s.est_start - 1
-             AND coalesce(r.snapshot_ts, r.ts) < s.end_ts - 1
-             AND r.playback_state = 'playing'
-           ORDER BY min(s.end_ts, coalesce((SELECT min(later.ts) FROM ratecue_status later WHERE later.ts > r.ts), 1e12)) - r.ts DESC,
-                    r.id DESC LIMIT 1) AS rc_id
-  FROM starts s)
+  SELECT s.id, s.ts, s.duration, r.id AS rc_id,
+         min(s.end_ts, coalesce((SELECT min(later.ts) FROM ratecue_status later WHERE later.ts > r.ts), 1e12)) - r.ts AS held
+  FROM starts s CROSS JOIN ratecue_status r
+  WHERE r.ts BETWEEN s.est_start - 1 AND s.end_ts + 10
+    AND coalesce(r.snapshot_ts, r.ts) >= s.est_start - 1
+    AND coalesce(r.snapshot_ts, r.ts) < s.end_ts - 1
+    AND +r.playback_state = 'playing'),
+longest AS (
+  SELECT said.*, row_number() OVER (PARTITION BY id ORDER BY held DESC, rc_id DESC) AS place FROM said)
 SELECT s.id AS playback_id,
        s.ts AS started,
        datetime(s.ts, 'unixepoch', 'localtime') AS started_local,
@@ -351,8 +352,8 @@ SELECT s.id AS playback_id,
        r.sound_check_level AS level,
        r.bits_kept,
        r.display_depth AS track_depth
-FROM said s JOIN ratecue_status r ON r.id = s.rc_id
-WHERE r.master_loudness IS NOT NULL"""
+FROM longest s JOIN ratecue_status r ON r.id = s.rc_id
+WHERE s.place = 1 AND r.master_loudness IS NOT NULL"""
 SCHEMA += TRACK_FORMATS.replace("{since}", "") + """;
 
 DROP VIEW IF EXISTS track_masters;
