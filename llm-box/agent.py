@@ -133,15 +133,19 @@ PLAYBACK_SCHEMA = """Playback database on the Mac (query with query_playback_db,
   ratecue_title, ratecue_rate_hz, ratecue_depth, ratecue_publication, ratecue_posterior24, ratecue_log_status,
   ratecue_depth_ms                              -- the last RateCue snapshot taken while this track was current
                                                 -- (from its est_start to 3 s before the next track's est_start)
-  ratecue_vs_decoder ('match'|'MISMATCH'|'ratecue_unknown'|'no_ratecue'|'no_decoder'),
+  ratecue_vs_decoder ('match'|'MISMATCH'|'ratecue_unknown'|'ratecue_late'|'no_ratecue'|'no_decoder'),
   ls_vs_decoder ('match'|'MISMATCH'|'ls_no_depth'|'ls_none'|'no_decoder'),      -- these two compare the bit depth alone
-  ratecue_rate_vs_decoder ('match'|'MISMATCH'|'ratecue_unknown'|'no_ratecue'|'no_decoder'),
+  ratecue_rate_vs_decoder ('match'|'MISMATCH'|'ratecue_unknown'|'ratecue_late'|'no_ratecue'|'no_decoder'),
   ls_rate_vs_decoder ('match'|'MISMATCH'|'ls_no_rate'|'ls_none'|'no_decoder'),  -- these two compare the sample rate
+      -- 'ratecue_late' = RateCue spoke in the play's last 3 s alone, where it can be of the next track already. Mostly a
+      -- play that was skipped within seconds. 'no_ratecue' = no word of it at all: RateCue was not running.
   ratecue_format_reported (1|0|NULL)            -- 1 = Music reported what RateCue displayed for some stream from 3 s before
                                                 -- the play to its end. A MISMATCH can then come from the report picked here:
                                                 -- Music changes a track's rendition while it plays, and opens the former
                                                 -- track's stream again as that one ends. lifecycle_events has every report.
   device_sample_rate_hz, device_transport, device_sample_age_s
+      -- What the output device was set to while the track played: the last state seen up to 15 s after the start, if it was
+      -- seen 3 s after it or later. NULL = nobody saw it then. The age is 0 where it was seen so before and after the start.
 - track_masters (VIEW, one row per play whose master RateCue knew, after RateCue 0.11.3): playback_id, started,
   started_local, duration, loudness (LUFS, the whole track), loudest_passage (LUFS, its loudest three seconds),
   true_peak (dBTP), peaks_above_average, peaks_above_passage (dB), kind ('loudness_war' = -9 LUFS or louder |
@@ -158,8 +162,9 @@ PLAYBACK_SCHEMA = """Playback database on the Mac (query with query_playback_db,
 - playback_events: id, ts, kind ('track_start'|'state'|'heartbeat'), state, duration, position, track_class
 - format_events: id, ts, source ('music.fpfs_report' priority 10 | 'coreaudio.ACAppleLosslessDecoder' 5 | 'music.AudioGroup' 4 |
   'coremedia.AudioQueue' 2 | 'music.audioCapabilities' 1), priority, sample_rate_hz, bit_depth, codec_hint, raw_message, lifecycle
-- device_state: id, ts, sample_rate_hz, transport, output_channels
-  (row written whenever the default output device or its rate changes)
+- device_state: id, ts, seen_until, sample_rate_hz, transport, output_channels
+  (one row per state of the default output device: first seen at ts, last seen at seen_until, looked at every 10 s;
+  seen_until NULL = a row from before it was kept)
 - dac_checks: id, ts, previous_rate_hz, rate_hz (what Core Audio reported), outcome ('dac_rate_confirmed' |
   'transition_verified' = also a relay click | 'failed' = the DAC's lights ended on light_rate_hz | 'incomplete' |
   'superseded'), light_rate_hz, light_confidence, light_delay_s, click_offset_s. One row per change of the DAC's rate,
@@ -840,7 +845,10 @@ def fetch_public_url(url):
     raise ValueError("too many redirects")
 
 
+# How many plays a cycle takes in at most, and how many it asks for at once. The gate refuses an answer of more than 40,000
+# characters, and a play has some 480: with all 200 in one question the same backlog was refused in every cycle.
 OBSERVE_BATCH = 200
+OBSERVE_PAGE = 50
 
 
 def depth_words(rate, depth):
@@ -851,9 +859,10 @@ def depth_words(rate, depth):
 def settled_tracks(rows):
     """Drops the newest track while it may still be playing. Its row changes until it ends: the decoder
     report, the audioCapabilities line and RateCue's last display all arrive after the start. A row read
-    before then would be recorded once, unfinished, and never read again. `mac_now` is the Mac's clock."""
+    before then would be recorded once, unfinished, and never read again. `mac_now` is the Mac's clock.
+    The last of a page may have later ones behind it. It then comes again, as the first of the next page."""
     rows = [dict(row) for row in rows]
-    if rows and len(rows) < OBSERVE_BATCH:
+    if rows:
         newest = rows[-1]
         now, start = newest.get("mac_now"), newest.get("est_start") or newest.get("started")
         if now is not None and start is not None \
@@ -1331,17 +1340,34 @@ class Agent:
         return "\n\nWhat the DAC itself showed at its changes of rate: " + ", ".join(
             f"{outcome} {n}" for outcome, n in sorted(counts.items()))
 
+    def new_tracks(self):
+        """The plays that ended since the last cycle, oldest first, and what kept the rest from being read, if anything did.
+        Read a page at a time. A page that is too long for the gate is asked for again at half its length."""
+        last, rows, page = int(self.kb.get("obs_watermark", "0")), [], OBSERVE_PAGE
+        while len(rows) < OBSERVE_BATCH:
+            wanted = min(page, OBSERVE_BATCH - len(rows))
+            res = self.mac.call({"op": "sql", "query":
+                                 f"SELECT *, CAST(strftime('%s', 'now') AS REAL) AS mac_now FROM track_formats "
+                                 f"WHERE playback_id > {last} ORDER BY playback_id LIMIT {wanted}"})
+            if not res.get("ok"):
+                if "too large" in str(res.get("error")) and wanted > 1:
+                    page = wanted // 2
+                    continue
+                return rows, res.get("error")
+            settled = settled_tracks([dict(zip(res["columns"], row)) for row in res["rows"]])
+            rows += settled
+            if len(res["rows"]) < wanted or not settled:
+                break
+            last = settled[-1]["playback_id"]
+        return rows, None
+
     def observe(self):
         """Pull new track_formats rows, flag anomalies, and create leads for novel situations."""
         if not self.mac.enabled:
             return "Mac not configured; no live observations."
-        last = int(self.kb.get("obs_watermark", "0"))
-        res = self.mac.call({"op": "sql", "query":
-                             f"SELECT *, CAST(strftime('%s', 'now') AS REAL) AS mac_now FROM track_formats "
-                             f"WHERE playback_id > {last} ORDER BY playback_id LIMIT {OBSERVE_BATCH}"})
-        if not res.get("ok"):
-            return f"Could not read observations: {res.get('error')}"
-        rows = settled_tracks([dict(zip(res["columns"], r)) for r in res["rows"]])
+        rows, unread = self.new_tracks()
+        if unread and not rows:
+            return f"Could not read observations: {unread}"
         prediction_summary = self.observe_predictions() + self.observe_dac_checks()
         if not rows:
             return "No new tracks since last cycle.\n\nBest-effort next-track prediction:\n" + prediction_summary
@@ -1429,6 +1455,7 @@ class Agent:
                                  "missing format observations", 4, force=True)
         shown = lines[-20:]
         return f"{len(rows)} new track(s):\n" + "\n".join(shown) + \
+            (f"\nThe tracks after these could not be read: {unread}" if unread else "") + \
             "\n\nBest-effort next-track prediction:\n" + prediction_summary
 
     def scorecard(self):

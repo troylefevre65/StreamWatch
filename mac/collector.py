@@ -34,6 +34,8 @@ HOME = os.path.expanduser("~/streamwatch")
 DB_PATH = os.environ.get("STREAMWATCH_DB", os.path.join(HOME, "streamwatch.db"))
 NOWPLAYING_INTERVAL = float(os.environ.get("STREAMWATCH_NOWPLAYING_INTERVAL", "2"))
 DEVICE_INTERVAL = float(os.environ.get("STREAMWATCH_DEVICE_INTERVAL", "10"))
+# The same state of the output device seen after a longer time than this is a row of its own.
+DEVICE_GAP = 3 * DEVICE_INTERVAL
 HEARTBEAT_INTERVAL = 60.0
 RAW_RETENTION_DAYS = int(os.environ.get("STREAMWATCH_RAW_RETENTION_DAYS", "30"))
 DEFAULT_LOG_PREDICATE = """process == "Music" AND (
@@ -149,9 +151,12 @@ CREATE TABLE IF NOT EXISTS queue_predictions(
   sample_rate_hz REAL, bit_depth INTEGER);
 CREATE INDEX IF NOT EXISTS queue_predictions_lc ON queue_predictions(lifecycle, ts);
 
+-- What the default output device was set to, one row for each state. ts is when it was first seen so, and seen_until
+-- when last: a state that goes on is seen every 10 s, and one that nobody looked at for 30 s is a new row. In a row from
+-- before seen_until was kept it is empty: how long that state was seen is not known.
 CREATE TABLE IF NOT EXISTS device_state(
   id INTEGER PRIMARY KEY, ts REAL NOT NULL, name TEXT, sample_rate_hz REAL, transport TEXT,
-  output_channels INTEGER, raw_json TEXT);
+  output_channels INTEGER, raw_json TEXT, seen_until REAL);
 CREATE INDEX IF NOT EXISTS device_state_ts ON device_state(ts);
 
 -- What the DAC itself showed when its rate changed, one row per change, from the optional sensor program: a camera on
@@ -268,8 +273,16 @@ joined AS (
              AND coalesce(r.snapshot_ts, r.ts) >= s.est_start - 1
              AND coalesce(r.snapshot_ts, r.ts) < s.end_ts - 3
            ORDER BY coalesce(r.snapshot_ts, r.ts) DESC, r.id DESC LIMIT 1) AS rc_id,
+         -- Whether it spoke in those last 3 s. A play that is skipped within seconds can have no other word of it, which
+         -- is not the same as a RateCue that does not run.
+         EXISTS (SELECT 1 FROM ratecue_status r
+           WHERE r.ts BETWEEN s.est_start - 1 AND s.end_ts + 10
+             AND coalesce(r.snapshot_ts, r.ts) >= max(s.est_start - 1, s.end_ts - 3)
+             AND coalesce(r.snapshot_ts, r.ts) < s.end_ts - 1
+             AND +r.publication_status <> 'stale') AS rc_late,
+         -- The last state of the output device that was seen up to 15 s after the start, and before the end.
          (SELECT d.id FROM device_state d
-           WHERE d.ts BETWEEN s.ts - 30 AND s.ts + 5
+           WHERE d.ts <= min(s.est_start + 15, s.end_ts)
            ORDER BY d.ts DESC LIMIT 1) AS dev_id
   FROM starts s)
 SELECT j.id AS playback_id,
@@ -300,6 +313,7 @@ SELECT j.id AS playback_id,
        rc.log_evidence_status AS ratecue_log_status,
        rc.depth_detection_ms AS ratecue_depth_ms,
        CASE WHEN dr.pid IS NULL THEN 'no_decoder'
+            WHEN rc.id IS NULL AND j.rc_late THEN 'ratecue_late'
             WHEN rc.id IS NULL OR rc.publication_status = 'stale' THEN 'no_ratecue'
             -- A lossy rendition has no source depth: showing one is a mismatch, showing none is right.
             WHEN dr.bit_depth IS NULL THEN CASE WHEN rc.display_depth IS NULL THEN 'match' ELSE 'MISMATCH' END
@@ -312,6 +326,7 @@ SELECT j.id AS playback_id,
             WHEN l.bit_depth = dr.bit_depth THEN 'match' ELSE 'MISMATCH' END AS ls_vs_decoder,
        -- The two above go by the depth alone. These go by the rate, for the same rows.
        CASE WHEN dr.sample_rate_hz IS NULL THEN 'no_decoder'
+            WHEN rc.id IS NULL AND j.rc_late THEN 'ratecue_late'
             WHEN rc.id IS NULL OR rc.publication_status = 'stale' THEN 'no_ratecue'
             WHEN rc.display_rate_hz IS NULL THEN 'ratecue_unknown'
             WHEN abs(rc.display_rate_hz - dr.sample_rate_hz) < 0.5 THEN 'match'
@@ -332,7 +347,9 @@ SELECT j.id AS playback_id,
             END AS ratecue_format_reported,
        dv.sample_rate_hz AS device_sample_rate_hz,
        dv.transport AS device_transport,
-       round(j.ts - dv.ts, 3) AS device_sample_age_s
+       -- How long before the start it was last seen so, 0 where it was seen so before and after, less than 0 for one that
+       -- was first seen after the start.
+       round(j.ts - max(dv.ts, min(j.ts, coalesce(dv.seen_until, dv.ts))), 3) AS device_sample_age_s
 FROM joined j
 LEFT JOIN dec_rank dr ON dr.pid = j.id AND dr.rn = 1
 LEFT JOIN dec_amb da ON da.pid = j.id
@@ -341,7 +358,10 @@ LEFT JOIN best_sr bsr ON bsr.pid = j.id AND bsr.rn = 1
 LEFT JOIN best_bd bbd ON bbd.pid = j.id AND bbd.rn = 1
 LEFT JOIN summary sm ON sm.pid = j.id
 LEFT JOIN ratecue_status rc ON rc.id = j.rc_id
-LEFT JOIN device_state dv ON dv.id = j.dev_id"""
+-- What switches the device for a track, as RateCue does, does it as the track begins, so the device counts as it was seen 3 s
+-- after the start or later: before that it can still have what the former track was given.
+LEFT JOIN device_state dv ON dv.id = j.dev_id
+  AND CASE WHEN dv.seen_until IS NULL THEN dv.ts >= j.ts - 30 ELSE dv.seen_until >= j.est_start + 3 END"""
 # How each play was mastered, by the last thing RateCue said while the track played, and what Music did to its level, by
 # what RateCue said longest beside that master. Not by the last here too: Music sets the level of a station's next track a
 # second or two before that one begins, and RateCue gives it from then on. A pause says nothing of it, and a play is left
@@ -467,6 +487,7 @@ MIGRATIONS = [
     ("ratecue_status", "master_loudness", "REAL"),
     ("ratecue_status", "master_loudest_passage", "REAL"),
     ("ratecue_status", "master_true_peak", "REAL"),
+    ("device_state", "seen_until", "REAL"),
 ]
 
 NOW_PLAYING_SCRIPT = r'''
@@ -981,6 +1002,7 @@ class Collector:
         self.stop = threading.Event()
         self.procs = []
         self.masters_seen = 0  # rows of ratecue_status with a master, since the start
+        self.device = self.device_row = self.device_seen = None  # the output device's last state, its row, when it was seen
 
     # --- unified log -------------------------------------------------------
     def log_loop(self):
@@ -1111,22 +1133,29 @@ class Collector:
         walk(data)
         return found[0] if found else None
 
+    def note_device(self, dev, now):
+        """Records the output device as it was seen at `now`. A state that goes on keeps its row, with the time it was last
+        seen. Seen again after a longer time without a look it is a new one: nobody knows what the device did meanwhile."""
+        snapshot = (dev.get("_name"), _num(dev.get("coreaudio_device_srate")), dev.get("coreaudio_device_transport"))
+        if snapshot == self.device and now - self.device_seen <= DEVICE_GAP:
+            self.store.execute("UPDATE device_state SET seen_until=? WHERE id=?", (now, self.device_row))
+        else:
+            channels = dev.get("coreaudio_device_output")
+            self.device_row = self.store.insert(
+                "device_state", ts=now, name=snapshot[0], sample_rate_hz=snapshot[1], transport=snapshot[2],
+                output_channels=int(channels) if str(channels).isdigit() else None,
+                raw_json=json.dumps(dev)[:4000], seen_until=now)
+            self.device = snapshot
+        self.device_seen = now
+
     def device_loop(self):
-        last, last_error = None, None
+        last_error = None
         while not self.stop.is_set():
             try:
                 dev = self.default_output_device()
                 last_error = None
                 if dev is not None:
-                    snapshot = (dev.get("_name"), _num(dev.get("coreaudio_device_srate")),
-                                dev.get("coreaudio_device_transport"))
-                    if snapshot != last:
-                        channels = dev.get("coreaudio_device_output")
-                        self.store.insert("device_state", ts=time.time(), name=snapshot[0],
-                                          sample_rate_hz=snapshot[1], transport=snapshot[2],
-                                          output_channels=int(channels) if str(channels).isdigit() else None,
-                                          raw_json=json.dumps(dev)[:4000])
-                        last = snapshot
+                    self.note_device(dev, time.time())
             except Exception as e:
                 if str(e) != last_error:
                     self.store.health("device", e)

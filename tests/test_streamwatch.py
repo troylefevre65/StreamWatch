@@ -1,9 +1,13 @@
 # SPDX-License-Identifier: GPL-3.0-only
+import base64
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import pathlib
 import plistlib
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -45,6 +49,17 @@ except ImportError:
 agent = load("streamwatch_agent", "llm-box/agent.py")
 smoke = load("streamwatch_smoke", "llm-box/model_smoke_test.py")
 model_eval_seed = load("streamwatch_model_eval_seed", "llm-box/model_eval_seed.py")
+
+
+def through_the_gate(path):
+    """Asks the gate as the agent does: the request goes in as text, and the answer comes back as the line it prints."""
+    def call(request):
+        raw, said = base64.b64encode(json.dumps(request).encode()).decode(), io.StringIO()
+        with mock.patch.object(gate, "DB_PATH", str(path)), contextlib.redirect_stdout(said), \
+                mock.patch.dict(os.environ, {"SSH_ORIGINAL_COMMAND": raw}):
+            gate.main()
+        return json.loads(said.getvalue())
+    return call
 
 
 class CollectorTests(unittest.TestCase):
@@ -290,6 +305,93 @@ class CollectorTests(unittest.TestCase):
             store.conn.close()
 
 
+class DeviceStateTests(unittest.TestCase):
+    """What the output device was set to while a track played."""
+
+    DEVICE = {"_name": "private device", "coreaudio_device_srate": 44100, "coreaudio_device_transport": "coreaudio_device_type_usb",
+              "coreaudio_device_output": 2}
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.path = pathlib.Path(temp.name) / "streamwatch.db"
+        self.store = collector.Store(str(self.path))
+        self.addCleanup(lambda: self.store.conn.close())
+
+    def state(self, ts, seen_until, rate):
+        self.store.insert("device_state", ts=ts, seen_until=seen_until, name="private device", sample_rate_hz=rate, transport="USB")
+
+    def plays(self, *starts):
+        for place, start in enumerate(starts):
+            self.store.insert("playback_events", ts=start, kind="track_start", state="playing", name="title", persistent_id=str(place),
+                              duration=200.0 + place, position=0.0)
+        return self.store.conn.execute("SELECT device_sample_rate_hz, device_sample_age_s FROM track_formats ORDER BY playback_id").fetchall()
+
+    def test_a_state_that_goes_on_has_one_row_with_the_time_it_was_last_seen(self):
+        watcher = collector.Collector(self.store)
+        rows = lambda: self.store.conn.execute("SELECT ts, seen_until, sample_rate_hz FROM device_state ORDER BY id").fetchall()
+        for now in (1000.0, 1010.2, 1020.4):
+            watcher.note_device(self.DEVICE, now)
+        self.assertEqual(rows(), [(1000.0, 1020.4, 44100.0)])
+        faster = dict(self.DEVICE, coreaudio_device_srate=96000)
+        watcher.note_device(faster, 1030.6)
+        self.assertEqual(rows(), [(1000.0, 1020.4, 44100.0), (1030.6, 1030.6, 96000.0)])
+        # Nobody looked for a while. What the device did meanwhile is not known, though it is as it was.
+        again = 1030.6 + collector.DEVICE_GAP + 1
+        watcher.note_device(faster, again)
+        self.assertEqual(rows()[1:], [(1030.6, 1030.6, 96000.0), (again, again, 96000.0)])
+
+    def test_the_collector_looks_again_and_again(self):
+        watcher = collector.Collector(self.store)
+        looks = [self.DEVICE, None, self.DEVICE, RuntimeError("no answer"), self.DEVICE]
+        def look():
+            if not looks:
+                watcher.stop.set()
+                return None
+            seen = looks.pop(0)
+            if isinstance(seen, Exception):
+                raise seen
+            return seen
+        with mock.patch.object(collector, "DEVICE_INTERVAL", 0), mock.patch.object(watcher, "default_output_device", look):
+            watcher.device_loop()
+        (first, last, count), = self.store.conn.execute("SELECT min(ts), max(seen_until), count(*) FROM device_state")
+        self.assertEqual(count, 1)
+        self.assertGreater(last, first)
+        self.assertEqual(self.store.conn.execute("SELECT component, message FROM collector_health WHERE component = 'device'").fetchall(),
+                         [("device", "no answer")])
+
+    def test_a_play_has_what_the_device_was_set_to_while_it_played(self):
+        # Looked at just as the first track begins, when it still has the former one's rate, and then ten seconds later.
+        self.state(900.0, 1000.1, 44100.0)
+        self.state(1010.3, 1400.0, 96000.0)
+        # The second track begins in the middle of that state. Nobody has looked since the third began.
+        self.assertEqual(self.plays(1000.0, 1200.0, 1399.0), [(96000.0, -10.3), (96000.0, 0.0), (None, None)])
+
+    def test_a_play_that_nobody_looked_at_the_device_in_has_none(self):
+        self.state(900.0, 1000.1, 44100.0)
+        self.state(1010.3, 1400.0, 96000.0)
+        self.assertEqual(self.plays(1000.0, 1008.0), [(None, None), (96000.0, -2.3)])
+
+    def test_a_state_from_before_its_end_was_kept_counts_for_half_a_minute(self):
+        self.state(975.0, None, 44100.0)
+        self.state(1208.0, None, 96000.0)
+        # The change that was seen eight seconds into the second track is that track's.
+        self.assertEqual(self.plays(1000.0, 1200.0, 1300.0), [(44100.0, 25.0), (96000.0, -8.0), (None, None)])
+
+    def test_a_database_from_before_gets_the_column_and_the_gate_gives_it_with_no_name(self):
+        old = self.path.with_name("old.db")
+        conn = sqlite3.connect(old)
+        conn.execute("CREATE TABLE device_state(id INTEGER PRIMARY KEY, ts REAL NOT NULL, name TEXT, sample_rate_hz REAL, transport TEXT, "
+                     "output_channels INTEGER, raw_json TEXT)")
+        conn.execute("INSERT INTO device_state(ts, name, sample_rate_hz) VALUES (1000.0, 'private device', 44100.0)")
+        conn.commit()
+        conn.close()
+        collector.Store(str(old)).conn.close()
+        call = through_the_gate(old)
+        self.assertEqual(call({"op": "sql", "query": "SELECT ts, seen_until, sample_rate_hz FROM device_state"})["rows"], [[1000.0, None, 44100.0]])
+        self.assertFalse(call({"op": "sql", "query": "SELECT seen_until, name FROM device_state"})["ok"])
+
+
 class RateCueSnapshotTests(unittest.TestCase):
     def test_menu_title_is_read_in_both_formats(self):
         self.assertEqual(collector.parse_menu_title("96 kHz / 24-bit"), (96000.0, 24))
@@ -509,6 +611,25 @@ class TrackBoundaryTests(unittest.TestCase):
             row = next(row for row in self.rows(store) if row["playback_id"] == first)
             self.assertEqual((row["ratecue_rate_hz"], row["ratecue_depth"]), (44100.0, 16))
             self.assertEqual((row["ratecue_vs_decoder"], row["ratecue_rate_vs_decoder"]), ("match", "match"))
+            store.conn.close()
+
+    def test_a_play_that_ratecue_spoke_of_at_its_end_alone_is_told_from_one_without_a_word(self):
+        with tempfile.TemporaryDirectory() as temp:
+            store = collector.Store(str(pathlib.Path(temp) / "streamwatch.db"))
+            plays = {}
+            for name, start in (("skipped", 1000.0), ("no word", 1004.0), ("stopped", 1300.0), ("stopped and skipped", 1600.0),
+                                ("the next one's word", 1604.0), ("after", 1608.0)):
+                plays[name] = self.start(store, start, 0.0, 200.0, name)
+                self.report(store, start + 0.5, name, 16)
+            self.snapshot(store, 1001.2, 16)
+            self.snapshot(store, 1310.0, None, status="stale")
+            self.snapshot(store, 1601.2, None, status="stale")
+            self.snapshot(store, 1607.4, 16)
+            said = {pid: words for pid, *words in store.conn.execute(
+                "SELECT playback_id, ratecue_vs_decoder, ratecue_rate_vs_decoder FROM track_formats")}
+            self.assertEqual({name: said[play] for name, play in plays.items()}, {
+                "skipped": ["ratecue_late"] * 2, "no word": ["no_ratecue"] * 2, "stopped": ["no_ratecue"] * 2,
+                "stopped and skipped": ["no_ratecue"] * 2, "the next one's word": ["no_ratecue"] * 2, "after": ["match"] * 2})
             store.conn.close()
 
     def test_previous_track_shown_with_the_new_position_is_not_a_play_of_its_own(self):
@@ -1948,9 +2069,6 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(agent.settled_tracks([playing]), [])
         over = dict(playing, mac_now=1210.0 + 240.0 + 11)
         self.assertEqual([row["playback_id"] for row in agent.settled_tracks([ended, over])], [1, 2])
-        # A full batch has later tracks behind it, so its last row is not the newest.
-        batch = [dict(playing, playback_id=i) for i in range(agent.OBSERVE_BATCH)]
-        self.assertEqual(len(agent.settled_tracks(batch)), agent.OBSERVE_BATCH)
 
         with tempfile.TemporaryDirectory() as temp:
             instance = agent.Agent.__new__(agent.Agent)
@@ -1966,6 +2084,71 @@ class AgentTests(unittest.TestCase):
             self.assertEqual(instance.kb.get("obs_watermark"), "1")
             self.assertEqual(instance.kb.q("SELECT count(*) FROM observations")[0][0], 1)
             instance.kb.db.close()
+
+    def observer(self, call):
+        """An agent with a database of its own and a Mac that answers with `call`."""
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        instance = agent.Agent.__new__(agent.Agent)
+        instance.kb = agent.KB(str(pathlib.Path(temp.name) / "agent.db"))
+        self.addCleanup(instance.kb.db.close)
+        instance.mac = mock.Mock()
+        instance.mac.enabled = True
+        instance.mac.call.side_effect = call
+        instance.observe_predictions = mock.Mock(return_value="none")
+        instance.observe_dac_checks = mock.Mock(return_value="")
+        return instance
+
+    def test_a_backlog_is_read_through_the_gate_in_pages(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = pathlib.Path(temp) / "streamwatch.db"
+            store = collector.Store(str(path))
+            now = time.time()
+            # Each of 230 tracks is over when the next begins, but for the last, which began 20 s ago.
+            for place in range(230):
+                store.insert("playback_events", ts=now - 20 - (229 - place) * 100, kind="track_start", state="playing", name="title",
+                             persistent_id=str(place), duration=80.0 + place % 9, position=0.0)
+            store.conn.close()
+            call = through_the_gate(path)
+            # All that a cycle takes in, in one question: this is what the agent asked, and what it was told each time.
+            self.assertIn("too large", call({"op": "sql", "query": f"SELECT * FROM track_formats LIMIT {agent.OBSERVE_BATCH}"})["error"])
+            for page in (agent.OBSERVE_PAGE, agent.OBSERVE_BATCH):  # The second is too long for the gate, and is halved.
+                with mock.patch.object(agent, "OBSERVE_PAGE", page):
+                    instance = self.observer(call)
+                    self.assertTrue(instance.observe().startswith(f"{agent.OBSERVE_BATCH} new track(s)"))
+                    self.assertEqual(instance.kb.get("obs_watermark"), "200")
+                    self.assertTrue(instance.observe().startswith("29 new track(s)"))
+                    self.assertTrue(instance.observe().startswith("No new tracks"))
+                    self.assertEqual([row[0] for row in instance.kb.q("SELECT playback_id FROM observations ORDER BY playback_id")],
+                                     list(range(1, 230)))
+
+    def test_a_track_at_the_end_of_a_page_that_may_still_play_is_read_with_the_next(self):
+        # Skipped a moment ago, the second could still be playing by its length. The third says that it is over.
+        columns = ("playback_id", "est_start", "duration", "mac_now")
+        tracks = [(1, 1000.0, 200.0, 1300.0), (2, 1210.0, 240.0, 1300.0), (3, 1290.0, 240.0, 1300.0)]
+        def call(request):
+            after, most = map(int, re.search(r"playback_id > (\d+) .* LIMIT (\d+)", request["query"]).groups())
+            return {"ok": True, "columns": list(columns), "rows": [track for track in tracks if track[0] > after][:most]}
+        with mock.patch.object(agent, "OBSERVE_PAGE", 2):
+            instance = self.observer(call)
+            self.assertTrue(instance.observe().startswith("2 new track(s)"))
+            self.assertEqual(instance.kb.get("obs_watermark"), "2")
+        # With one to a page there is no telling, and the question is not asked for ever.
+        with mock.patch.object(agent, "OBSERVE_PAGE", 1):
+            instance = self.observer(call)
+            self.assertTrue(instance.observe().startswith("1 new track(s)"))
+            self.assertEqual(instance.mac.call.call_count, 2)
+
+    def test_what_was_read_before_a_page_fails_is_kept(self):
+        columns = ["playback_id", "est_start", "duration", "mac_now"]
+        rows = [[place, place * 300.0, 200.0, 90000.0] for place in range(1, agent.OBSERVE_PAGE + 1)]
+        instance = self.observer([{"ok": True, "columns": columns, "rows": rows}, {"ok": False, "error": "ssh timed out"},
+                                  {"ok": False, "error": "ssh timed out"}])
+        seen = instance.observe()
+        self.assertTrue(seen.startswith(f"{agent.OBSERVE_PAGE} new track(s)"))
+        self.assertIn("The tracks after these could not be read: ssh timed out", seen)
+        self.assertEqual(instance.kb.get("obs_watermark"), str(agent.OBSERVE_PAGE))
+        self.assertEqual(instance.observe(), "Could not read observations: ssh timed out")
 
     def test_observe_tells_a_rate_that_differs_and_calls_a_lossy_play_lossy(self):
         # The depth agrees in the first two and the rate does not: Music reported RateCue's format for another stream around
