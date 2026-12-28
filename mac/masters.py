@@ -97,12 +97,14 @@ Dynamic: {len(dynamic)}. Neither: {len(found) - len(loud) - len(dynamic)}.</p>
 {section("The loudest", loud, "None at −9 LUFS or louder.")}
 {section("The most dynamic", dynamic, "None by the rule below.")}
 <footer>
-<p><b>Loudness war:</b> mastered at −9 LUFS or louder. Music turns such a track down again in a station, and what was
-pressed out of its peaks does not come back.</p>
+<p><b>Loudness war:</b> mastered at −9 LUFS or louder. Music turns such a track down again in a station. As a rule a
+track is made that loud by pressing its peaks down, and what is pressed out does not come back. The numbers do not say
+whether that was done to this one: a steady sound has small peaks by nature.</p>
 <p><b>Dynamic:</b> the highest peak stands 14 dB or more above the average, and 8 dB or more above the loudest three
 seconds. No standard draws these lines. They are RateCue's.</p>
-<p><b>Bits that get through:</b> how many of the track's own reach the device, as Music's level leaves them. A dash stands
-where RateCue does not know, as for a lossy track or with Music's volume below 100%.</p>
+<p><b>Bits that get through:</b> how many of the track's own reach the device, as Music's level leaves them. RateCue works
+that out, one bit for every 6 dB down, and nobody has measured it. A dash stands where RateCue does not know, as for a
+lossy track or with Music's volume below 100%.</p>
 <p>The numbers are Music's own, which RateCue reads in Music's log. This page is made on this Mac and is sent nowhere.</p>
 </footer></body></html>
 """
