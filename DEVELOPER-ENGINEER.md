@@ -83,7 +83,7 @@ A matching message is kept in `raw_log` only when it also matches a keep-list of
 | `queue_predictions` | Notice from Music about a queue item before it played: `queued` or `prebuffered` | No |
 | `playback_events` | Observed playback change | `name`, `artist`, `album`, `persistent_id` |
 | `ratecue_status` | Change in what RateCue displayed | `raw_json` |
-| `device_state` | Sample of the default output device | `name`, `raw_json` |
+| `device_state` | State of the default output device, from when it was first seen so (`ts`) to when last (`seen_until`) | `name`, `raw_json` |
 | `track_format_cache`, `track_transitions`, `prediction_events` | Private prediction state, keyed by persistent ID | The whole table |
 | `dac_checks` | Change of the DAC's rate that the [optional sensors](#the-dac-sensors) watched | No |
 | `collector_health` | Message from the collector, or from the sensors, about itself | No |
@@ -111,14 +111,18 @@ A track runs from its estimated start to the next track's. The collector notices
 
 What RateCue displays in a play's last three seconds is left out. Music opens the next track up to 1.5 s before this one ends, RateCue goes with it, and its snapshot's time is in whole seconds.
 
+`device_sample_rate_hz` is what the output device was set to while the play was on. RateCue and programs like it switch the device as a track begins, so a look at that moment can still find what the former track was given. The view takes the last state seen up to 15 s after the start, and only if it was seen 3 s after the start or later. `device_sample_age_s` is 0 where it was seen so before the start and after it. The collector looks every 10 s and moves `seen_until` on while nothing changes. After 30 s without a look the same state is a new row, so a collector that did not run leaves no device behind for the plays it missed. A row from before `seen_until` was kept says only when a state began, and counts for 30 s.
+
 `stream_sample_rate_hz` and `stream_bit_depth` are the decoder report's, and those of the best other log source for a play without one. A report without a depth leaves the depth empty: a depth logged nearby is another stream's.
 
-Two pairs of columns classify every play as `match`, `MISMATCH`, not known (`ratecue_unknown`, `ls_no_depth`, `ls_no_rate`), `no_ratecue`/`ls_none` or `no_decoder`:
+Two pairs of columns classify every play as `match`, `MISMATCH`, not known (`ratecue_unknown`, `ls_no_depth`, `ls_no_rate`), `ratecue_late`, `no_ratecue`/`ls_none` or `no_decoder`:
 
 | Compared | RateCue | LosslessSwitcher's method |
 |---|---|---|
 | The bit depth alone | `ratecue_vs_decoder` | `ls_vs_decoder` |
 | The sample rate alone | `ratecue_rate_vs_decoder` | `ls_rate_vs_decoder` |
+
+`ratecue_late` is a play that RateCue spoke of in its last three seconds alone, which do not count. It is mostly one that was skipped within seconds, and it is kept apart from `no_ratecue`, where RateCue said nothing of it or had stopped.
 
 For a lossy rendition, displaying no depth is a `match` and displaying one is a `MISMATCH`. The agent keeps a running scorecard of these classes. Each depth or rate that RateCue has otherwise than the decoder, each unknown depth that had decoder evidence, and each missing decoder report becomes a research lead. The lead names the playback, the lifecycle, the timing and the code file to examine.
 
@@ -262,7 +266,7 @@ The gate cannot give a shell, write a file, read an arbitrary preference domain,
 ### How the agent runs
 
 1. **Sync.** It refreshes the git mirrors (at most hourly) and notes new RateCue commits.
-2. **Observe.** It pulls new rows from `track_formats`, updates the scorecard, and flags `RC_MISMATCH`, `RC_UNKNOWN` and `LS_MISMATCH` by the bit depth, `RC_RATE_MISMATCH` and `LS_RATE_MISMATCH` by the sample rate, `AMBIGUOUS` (competing lifecycles), `no_format` and `resampled?` (stream rate differs from device rate). Flagged plays and new format/device combinations become leads automatically, except where only LosslessSwitcher's method has another rate. It also counts the outcomes in `dac_checks`, where there are any, and opens one lead for each pair of rates the DAC's lights and Core Audio disagreed on.
+2. **Observe.** It pulls new rows from `track_formats`, 50 at a time and 200 in a cycle at most, since the gate refuses an answer of more than 40,000 characters. A page that is refused is asked for again at half its length. A track that may still be playing waits for a later cycle. The agent then updates the scorecard, and flags `RC_MISMATCH`, `RC_UNKNOWN` and `LS_MISMATCH` by the bit depth, `RC_RATE_MISMATCH` and `LS_RATE_MISMATCH` by the sample rate, `AMBIGUOUS` (competing lifecycles), `no_format` and `resampled?` (stream rate differs from device rate). Flagged plays and new format/device combinations become leads automatically, except where only LosslessSwitcher's method has another rate. It also counts the outcomes in `dac_checks`, where there are any, and opens one lead for each pair of rates the DAC's lights and Core Audio disagreed on.
 3. **Investigate.** It picks the highest-priority open lead. The LLM gets a brief: scorecard, new observations, existing proposals, findings so far, searches already run, recently closed leads, and the focus lead. It then works with its tools for up to `MAX_STEPS` steps, recording findings, drafting proposals and spawning follow-up leads.
 4. **Close.** It marks the lead `done` or `dead_end`. A lead still open after 4 attempts is closed automatically.
 5. **Exhaustion.** When no leads remain, it brainstorms new avenues. After 3 brainstorms that produce nothing new, it idles: it keeps watching for new observations and brainstorms again once a day.
