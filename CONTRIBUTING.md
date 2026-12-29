@@ -23,7 +23,7 @@ The [developer and engineer guide](DEVELOPER-ENGINEER.md) describes how these pa
 | --- | --- |
 | [`mac/collector.py`](mac/collector.py) | The always-on collector: log polling, playback observation, RateCue snapshots, device state, and the comparison views. Standard library only. |
 | [`mac/masters.py`](mac/masters.py) | The page of the week's masters, which the collector writes for the listener at the Mac. |
-| [`mac/readonly_gate.py`](mac/readonly_gate.py) | The forced SSH command: read-only SQL with private columns denied, and an allowlist of diagnostics. |
+| [`mac/readonly_gate.py`](mac/readonly_gate.py) | The forced SSH command: read-only SQL on a copy of the permitted tables and columns, and an allowlist of diagnostics. |
 | [`mac/sensors/`](mac/sensors) | The optional DAC sensors, in Swift: the rule in `SensorRule.swift`, the camera, microphone, Core Audio and database around it in `SensorWatch.swift`. |
 | [`llm-box/agent.py`](llm-box/agent.py) | The research agent: observation, leads, tools, findings, and proposal drafts. |
 | [`mac/install.sh`](mac/install.sh), [`mac/install-sensors.sh`](mac/install-sensors.sh), [`llm-box/provision.sh`](llm-box/provision.sh) | Installation on the Mac, of the optional sensors, and on the model host. The first two stop and start their LaunchAgent with [`mac/launchd.sh`](mac/launchd.sh). |

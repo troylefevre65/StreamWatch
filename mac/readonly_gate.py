@@ -4,7 +4,8 @@
 
 The LLM box's SSH key is installed with command="... readonly_gate.py",restrict so it can only
 run the read-only operations below. Requests arrive as base64-encoded JSON in SSH_ORIGINAL_COMMAND:
-  {"op": "sql", "query": "SELECT ..."}       read-only query against the collector database
+  {"op": "sql", "query": "SELECT ..."}       read-only query against a copy of what the agent may read of the
+                                             collector database (see PERMITTED)
   {"op": "cmd", "argv": ["system_profiler", "SPAudioDataType"]}   allowlisted diagnostic command
 Every response is one JSON object on stdout.
 """
@@ -17,6 +18,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+import urllib.parse
 from datetime import datetime
 
 DB_PATH = os.environ.get("STREAMWATCH_DB", os.path.expanduser("~/streamwatch/streamwatch.db"))
@@ -41,12 +43,65 @@ OPTIONAL_BINARIES = {
 RATECUE_READONLY = [["--version"], ["version"], ["--help"], ["menu-status"], ["log-format"],
                     ["decoder-status"], ["first-track-trace", "export"]]
 LOG_TIME_FORMATS = ("%Y-%m-%d %H:%M:%S%z", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M:%S.%f%z", "%Y-%m-%d %H:%M:%S.%f")
-SENSITIVE_COLUMNS = {
-    "name", "artist", "album", "persistent_id", "raw_json",
-    "from_persistent_id", "to_persistent_id", "predicted_persistent_id",
+# What the agent may read of the collector's database: these tables with these columns, and the rows that four of
+# its views give. A question is never asked of the database itself. It is asked of a copy in memory that is made for
+# that question and holds these and nothing else. A track's title, artist, album and persistent ID, a snapshot's raw
+# JSON, a device's name and the three tables of the predictor (prediction_events, track_format_cache,
+# track_transitions) are not in it, so no way of asking finds them. The agent's own description of the database,
+# PLAYBACK_SCHEMA in llm-box/agent.py, names the same tables and columns, and a test holds the two together.
+PERMITTED = {
+    "raw_log": ("id", "ts", "subsystem", "category", "message"),
+    "format_events": ("id", "ts", "source", "priority", "sample_rate_hz", "bit_depth", "codec_hint", "raw_message",
+                      "lifecycle"),
+    "lifecycle_events": ("id", "ts", "lifecycle", "kind", "start_ts", "sample_rate_hz", "bit_depth", "audio_format",
+                         "rendition", "raw_message"),
+    "ratecue_status": ("id", "ts", "snapshot_ts", "menu_title", "display_rate_hz", "display_depth", "certainty",
+                       "publication_status", "correlated_depth", "most_likely_depth", "posterior24",
+                       "evidence_available", "conflict", "log_evidence_status", "playback_state", "rate_detection_ms",
+                       "depth_detection_ms", "provenance", "sound_check_level", "bits_kept", "master_loudness",
+                       "master_loudest_passage", "master_true_peak"),
+    "playback_events": ("id", "ts", "kind", "state", "duration", "position", "track_class"),
+    "queue_predictions": ("id", "ts", "lifecycle", "stage", "sample_rate_hz", "bit_depth"),
+    "device_state": ("id", "ts", "sample_rate_hz", "transport", "output_channels", "seen_until"),
+    "dac_checks": ("id", "ts", "previous_rate_hz", "rate_hz", "outcome", "light_rate_hz", "light_confidence",
+                   "light_delay_s", "click_offset_s"),
+    "collector_health": ("ts", "component", "message"),
+    # The views. The copy has the rows they give at that moment, as tables of the same names.
+    "track_formats": ("playback_id", "started", "started_local", "est_start", "duration", "track_class",
+                      "stream_sample_rate_hz", "stream_bit_depth", "format_sources", "codec_hints", "decoder_rate_hz",
+                      "decoder_bit_depth", "decoder_audio_format", "decoder_lifecycle", "decoder_start_offset_s",
+                      "decoder_report_delay_s", "decoder_competing", "decoder_competing_depths", "ls_rate_hz",
+                      "ls_bit_depth", "ls_codec_hint", "ratecue_title", "ratecue_rate_hz", "ratecue_depth",
+                      "ratecue_publication", "ratecue_posterior24", "ratecue_log_status", "ratecue_depth_ms",
+                      "ratecue_vs_decoder", "ls_vs_decoder", "ratecue_rate_vs_decoder", "ls_rate_vs_decoder",
+                      "ratecue_format_reported", "device_sample_rate_hz", "device_transport", "device_sample_age_s"),
+    "track_masters": ("playback_id", "started", "started_local", "duration", "loudness", "loudest_passage",
+                      "true_peak", "peaks_above_average", "peaks_above_passage", "kind", "level", "bits_kept",
+                      "track_depth"),
+    "prediction_metrics": ("metric_date", "horizon", "prediction_count", "pending_count", "sequence_hits",
+                           "sequence_misses", "rate_hits", "rate_misses", "depth_hits", "depth_misses",
+                           "mean_sequence_confidence", "mean_observed_after_s"),
+    "queue_prediction_metrics": ("metric_date", "stage", "prediction_count", "unresolved_count", "format_hits",
+                                 "format_misses", "rate_misses", "depth_misses", "played_lossy", "lead_under_1s",
+                                 "mean_lead_s", "min_lead_s"),
 }
-PRIVATE_TABLES = {"prediction_events", "track_format_cache", "track_transitions"}
-PRIVATE_SQL_FUNCTIONS = {"load_extension", "readfile", "writefile"}
+# The collector's indexes on those tables, for a question that joins them or asks for a span of time.
+COPY_INDEXES = {
+    "raw_log": (("ts",),), "format_events": (("ts",),),
+    "lifecycle_events": (("ts",), ("start_ts",), ("lifecycle", "ts")),
+    "ratecue_status": (("ts",),), "playback_events": (("ts",),), "queue_predictions": (("lifecycle", "ts"),),
+    "device_state": (("ts",),), "dac_checks": (("ts",),),
+    "track_formats": (("playback_id",),), "track_masters": (("playback_id",),),
+}
+COPY_CLEANER = "streamwatch_clean"
+PRIVATE_SQL_FUNCTIONS = {"load_extension", "readfile", "writefile", COPY_CLEANER}
+# What a question may do: select, read the copy's tables, call functions and use a recursive table expression.
+# Anything else is refused, whatever it is called: a pragma, a transaction, a write, another database.
+READING = (sqlite3.SQLITE_SELECT, getattr(sqlite3, "SQLITE_RECURSIVE", 33))
+HOME = os.path.expanduser("~")
+OTHER_HOMES = re.compile(r"/(Users|home)/(?!Shared/)[^/\s'\":;,)]+")
+# A file's address names the file, and a track's file is named after the track.
+FILE_ADDRESS = re.compile(r"file://[^\s'\"<>]*")
 
 
 # Music logs the track title inside its mediaFormatinfo record. macOS writes <private> there unless a
@@ -61,6 +116,21 @@ def redact_titles(text):
         return text
     return TITLE_RE.sub(lambda m: m.group(1) + "<title>" + m.group(3), text)
 
+
+def without_private_text(text):
+    """What a text of the copy holds: the track title in Music's mediaFormatinfo record replaced, a file's address
+    left out, and the path of a home folder, which has an account's name in it, shortened. The collector's own
+    messages name its files. Bytes are read as the text they may be, and come back as they were if nothing is found."""
+    if isinstance(text, (bytes, bytearray)):
+        read = bytes(text).decode("utf-8", "replace")
+        cleaned = without_private_text(read)
+        return text if cleaned == read else cleaned
+    if not isinstance(text, str):
+        return text
+    text = FILE_ADDRESS.sub("file://<path>", redact_titles(text))
+    if len(HOME) > 1 and HOME in text:
+        text = text.replace(HOME, "~")
+    return OTHER_HOMES.sub(lambda m: f"/{m.group(1)}/<user>", text)
 
 
 def _duration_seconds(text):
@@ -212,38 +282,93 @@ def _safe_audio_profile(text):
     return json.dumps({"audio": found}, sort_keys=True)
 
 
+def _reads(query):
+    """The permitted tables that a question names. A table it reads is named in its text, so this leaves none out. One
+    that is named and not read costs the time to copy it and nothing else."""
+    return {table for table in PERMITTED
+            if re.search(rf"(?i)(?<![A-Za-z0-9_]){table}(?![A-Za-z0-9_])", query)}
+
+
+def copy_for(query, deadline):
+    """A database in memory with the permitted tables and columns as the collector's database has them at this moment,
+    and nothing else of it. Every permitted table is there. Those the question names have their rows, with every text
+    passed through without_private_text. The collector's database is attached for the copying alone and is gone again
+    before this returns: the question is never compiled or run while it is there."""
+    conn = sqlite3.connect("file::memory:", uri=True, isolation_level=None)
+    try:
+        conn.create_function(COPY_CLEANER, 1, without_private_text, deterministic=True)
+        conn.set_progress_handler(lambda: 1 if time.time() > deadline else 0, 10000)
+        source = "file:" + urllib.parse.quote(os.path.abspath(DB_PATH)) + "?mode=ro"
+        conn.execute("ATTACH DATABASE ? AS collector", (source,))
+        needed = _reads(query)
+        marks = ["mediaFormatinfo '", "/Users/", "/home/", "file://"] + ([HOME] if len(HOME) > 1 else [])
+        conn.execute("BEGIN")
+        try:
+            for table, permitted in PERMITTED.items():
+                there = {row[1]: row for row in conn.execute(f"PRAGMA collector.table_info({table})")}
+                columns = [column for column in permitted if column in there]
+                if not columns:
+                    continue  # A database from before this table: the question gets SQLite's own "no such table".
+                keys = [column for column in there if there[column][5]]
+                conn.execute(f"CREATE TABLE main.{table} (" + ", ".join(
+                    f"{column} {there[column][2]}"
+                    + (" PRIMARY KEY" if keys == [column] and there[column][2].upper() == "INTEGER" else "")
+                    for column in columns) + ")")
+                if table not in needed:
+                    continue
+                # A number cannot name anything. Any other value is looked at, and changed where it has a mark. What
+                # a value is counts here, not what its column is declared to hold: SQLite keeps a text in either.
+                marked = " OR ".join("instr({0}, ?)" for _ in marks)
+                given = [f"CASE WHEN typeof({{0}}) IN ('text', 'blob') AND ({marked}) THEN {COPY_CLEANER}({{0}}) "
+                         f"ELSE {{0}} END".format(column) for column in columns]
+                conn.execute(f"INSERT INTO main.{table} ({', '.join(columns)}) SELECT {', '.join(given)} "
+                             f"FROM collector.{table}", marks * len(columns))
+                for index in COPY_INDEXES.get(table, ()):
+                    if all(column in columns for column in index):
+                        name = f"{table}_{'_'.join(index)}"
+                        conn.execute(f"CREATE INDEX main.{name} ON {table} ({', '.join(index)})")
+            conn.execute("COMMIT")
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.execute("DETACH DATABASE collector")
+        # Nothing but the copy may be left to ask: one database, in memory, with no file behind it.
+        left = [(row[1], row[2]) for row in conn.execute("PRAGMA database_list") if row[1] != "temp" or row[2]]
+        if left != [("main", "")]:
+            raise sqlite3.OperationalError("the copy is not alone")
+        conn.execute("PRAGMA query_only=ON")
+    except BaseException:
+        conn.close()
+        raise
+    return conn
+
+
 def run_sql(query):
     q = (query or "").strip().rstrip(";").strip()
     if not re.match(r"(?is)^(select|with)\b", q) or ";" in q:
         return {"ok": False, "error": "only a single SELECT/WITH statement is allowed"}
-    conn = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=10)
-    conn.execute("PRAGMA query_only=ON")
-    def authorize(action, table, column, database, source):
-        del database
-        if action == sqlite3.SQLITE_READ and table in PRIVATE_TABLES and source != "prediction_metrics":
-            return sqlite3.SQLITE_DENY
-        if action == sqlite3.SQLITE_READ and str(column or "").lower() in SENSITIVE_COLUMNS:
-            return sqlite3.SQLITE_DENY
-        if action in (
-            sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE,
-            sqlite3.SQLITE_ATTACH, sqlite3.SQLITE_DETACH, sqlite3.SQLITE_CREATE_INDEX,
-            sqlite3.SQLITE_CREATE_TABLE, sqlite3.SQLITE_CREATE_TEMP_INDEX,
-            sqlite3.SQLITE_CREATE_TEMP_TABLE, sqlite3.SQLITE_CREATE_TEMP_TRIGGER,
-            sqlite3.SQLITE_CREATE_TEMP_VIEW, sqlite3.SQLITE_CREATE_TRIGGER,
-            sqlite3.SQLITE_CREATE_VIEW, sqlite3.SQLITE_DROP_INDEX,
-            sqlite3.SQLITE_DROP_TABLE, sqlite3.SQLITE_DROP_TEMP_INDEX,
-            sqlite3.SQLITE_DROP_TEMP_TABLE, sqlite3.SQLITE_DROP_TEMP_TRIGGER,
-            sqlite3.SQLITE_DROP_TEMP_VIEW, sqlite3.SQLITE_DROP_TRIGGER,
-            sqlite3.SQLITE_DROP_VIEW, sqlite3.SQLITE_ALTER_TABLE,
-            sqlite3.SQLITE_REINDEX,
-        ):
-            return sqlite3.SQLITE_DENY
-        if action == sqlite3.SQLITE_FUNCTION and str(table or column or "").lower() in PRIVATE_SQL_FUNCTIONS:
-            return sqlite3.SQLITE_DENY
-        return sqlite3.SQLITE_OK
-    conn.set_authorizer(authorize)
     deadline = time.time() + SQL_TIMEOUT
-    conn.set_progress_handler(lambda: 1 if time.time() > deadline else 0, 10000)
+    try:
+        conn = copy_for(q, deadline)
+    except sqlite3.Error:
+        # SQLite's own words are not passed on here: where it cannot open the database it names the file's place.
+        if time.time() > deadline:
+            return {"ok": False, "error": f"timed out after {SQL_TIMEOUT}s while reading the collector database"}
+        return {"ok": False, "error": "the collector database could not be read"}
+    readable = set(PERMITTED) | {"sqlite_master", "sqlite_schema"}
+
+    def authorize(action, first, second, database, source):
+        del source
+        if action in READING:
+            return sqlite3.SQLITE_OK
+        # SQLite names no database where a table is read and no column of it, as in count(*).
+        if action == sqlite3.SQLITE_READ and database in ("main", None) and first in readable:
+            return sqlite3.SQLITE_OK
+        if action == sqlite3.SQLITE_FUNCTION and str(second or first or "").lower() not in PRIVATE_SQL_FUNCTIONS:
+            return sqlite3.SQLITE_OK
+        return sqlite3.SQLITE_DENY
+    conn.set_authorizer(authorize)
     try:
         cur = conn.execute(q)
         cols = [c[0] for c in cur.description or []]
@@ -252,7 +377,7 @@ def run_sql(query):
         return {"ok": False, "error": f"sqlite: {e}"}
     finally:
         conn.close()
-    # Rows the collector stored before it redacted titles itself still hold them.
+    # The copy's texts were cleaned as it was made. This is the same look once more, at what goes out.
     rows = [tuple(redact_titles(cell) for cell in row) for row in rows[:MAX_ROWS + 1]]
     return {"ok": True, "columns": cols, "rows": rows[:MAX_ROWS], "truncated": len(rows) > MAX_ROWS}
 
