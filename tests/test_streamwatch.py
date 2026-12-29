@@ -919,9 +919,12 @@ class MastersTests(unittest.TestCase):
         status = self.folder / "menu-status.json"
         watcher = collector.Collector(self.store)
         def write(**fields):
-            status.write_text(json.dumps({
+            # As RateCue does it: whole, and then in the place of the one before. The collector never sees half of one.
+            whole = self.folder / "menu-status.new"
+            whole.write_text(json.dumps({
                 "menuTitle": "44.1 kHz / 16-bit", "playbackState": "playing", "publicationStatus": "published",
                 "snapshotAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), **fields}))
+            os.replace(whole, status)
         def stored(count):
             for _ in range(200):
                 if self.store.conn.execute("SELECT count(*) FROM ratecue_status").fetchone()[0] >= count:
