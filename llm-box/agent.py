@@ -924,6 +924,7 @@ def shell_title(title):
 
 # An address in a text, and a link in a page.
 GIVEN_URL = re.compile(r"https?://[^\s<>\"'`\\^{}|]+")
+ALONE_URL = re.compile(r"https?://\S+")
 PAGE_LINK = re.compile(r"""(?is)<a\b[^>]*?\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""")
 # How many addresses one result can add. A page with more links than that is a list, and its first ones do.
 MAX_GIVEN = 2000
@@ -951,13 +952,19 @@ def same_address(url):
 
 
 def addresses_in(text):
-    """The web addresses written in a text, without the punctuation that ends a sentence after them."""
+    """The web addresses written in a text. One that stands alone on its line is taken whole, as a search result's
+    does: an address may have a quote or a bracket in it. One inside a sentence is taken without the punctuation that
+    ends the sentence after it."""
     found = []
-    for match in GIVEN_URL.finditer(text or ""):
-        url = match.group(0).rstrip(".,;:!?*")
-        while url and url[-1] in ")]" and url.count(url[-1]) > url.count("(" if url[-1] == ")" else "["):
-            url = url[:-1].rstrip(".,;:!?*")
-        found.append(url)
+    for line in (text or "").splitlines():
+        alone = line.strip()
+        if ALONE_URL.fullmatch(alone):
+            found.append(alone)
+        for match in GIVEN_URL.finditer(line):
+            url = match.group(0).rstrip(".,;:!?*")
+            while url and url[-1] in ")]" and url.count(url[-1]) > url.count("(" if url[-1] == ")" else "["):
+                url = url[:-1].rstrip(".,;:!?*")
+            found.append(url)
     return found
 
 
@@ -1070,7 +1077,7 @@ class Agent:
         text = (f"[via {used}]\n" if used != "duckduckgo" else "") + "\n".join(lines)
         self.kb.x("INSERT OR REPLACE INTO searches(norm, query, ts, results) VALUES(?,?,?,?)",
                   (norm, query, time.time(), text))
-        self.give("ddg_search", addresses_in(text))
+        self.give("ddg_search", [r.get("href") or r.get("url", "") for r in results] + addresses_in(text))
         return text
 
     def t_fetch_url(self, url, offset=0):

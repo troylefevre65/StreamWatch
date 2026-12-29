@@ -2624,7 +2624,8 @@ class GivenAddressTests(unittest.TestCase):
                          '<a href="/next?page=2">more</a> <a href=\'https://other.example/a#part\'>a</a>'
                          '<a href="mailto:x@example.com">mail</a></body></html>')
 
-        results = [{"title": "ALAC", "href": "https://docs.example/alac?id=7", "body": "see https://docs.example/more."}]
+        results = [{"title": "ALAC", "href": "https://docs.example/alac?id=7", "body": "see https://docs.example/more."},
+                   {"title": "A song", "href": "https://docs.example/wiki/Rock_'n'_Roll", "body": ""}]
         with mock.patch.object(agent, "fetch_public_url", fetch), mock.patch.object(agent, "SEARCH_MIN_INTERVAL", 0), \
                 mock.patch.object(agent, "duckduckgo_search", lambda query, n: results):
             # Before anything was searched: the address is the model's own, with what it read in it.
@@ -2665,6 +2666,9 @@ class GivenAddressTests(unittest.TestCase):
             self.assertIn("cached results", instance.t_ddg_search("apple lossless format"))
             self.assertIn("Lossless audio", instance.t_fetch_url("https://docs.example/alac?id=7"))
             self.assertEqual(len(fetched), asked + 1)
+            # A result's address with a quote in it is given whole, from the search and from the stored one alike.
+            self.assertIn("Lossless audio", instance.t_fetch_url("https://docs.example/wiki/Rock_'n'_Roll"))
+            self.assertEqual(fetched[-1], "https://docs.example/wiki/Rock_'n'_Roll")
 
     def test_what_repeats_the_models_own_words_gives_no_address(self):
         instance = self.an_agent()
@@ -2730,6 +2734,9 @@ class GivenAddressTests(unittest.TestCase):
                          ["https://a.example/x_(y)", "https://b.example/z", "https://c.example/q?a=1&b=2"])
         self.assertEqual(agent.addresses_in('<a href="https://d.example/p">x</a> `https://e.example/` none: ftp://f.example'),
                          ["https://d.example/p", "https://e.example/"])
+        # A result's address stands alone on its line, and is taken whole: with a quote in it, or a bracket.
+        self.assertEqual(agent.addresses_in("1. A title\n   https://g.example/wiki/Rock_'n'_Roll_(song)\n   a snippet"),
+                         ["https://g.example/wiki/Rock_'n'_Roll_(song)", "https://g.example/wiki/Rock_"])
         same = agent.same_address
         self.assertEqual(same("HTTPS://Example.COM:443/Path?Q=1#frag"), "https://example.com/Path?Q=1")
         self.assertEqual(same("http://example.com"), "http://example.com/")
