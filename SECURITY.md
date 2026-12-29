@@ -71,9 +71,6 @@ The Mac installer uses user-scoped directories, a mode-600 authorized-keys file 
 
 ## Reporting a vulnerability
 
-Do not publish credentials, raw databases or reproducible private paths in a public issue. Use GitHub's private vulnerability reporting for the relevant repository:
-
-- [RateCue security](https://github.com/troylefevre65/RateCue/security/advisories/new)
-- Enable GitHub private vulnerability reporting for public StreamWatch deployments. Until then, contact the repository owner directly.
+Report a vulnerability privately, and not in a public issue. StreamWatch shares [RateCue's private form at GitHub](https://github.com/troylefevre65/RateCue/security/advisories/new): begin the title with StreamWatch. Leave out credentials, raw databases and private paths there too.
 
 Include the affected commit, reproduction, access boundary and impact. Redact personal track, host, network and device data.

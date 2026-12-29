@@ -345,7 +345,7 @@ python3 -m unittest discover -s tests -v
 
 [`tests/SensorRuleTests.swift`](tests/SensorRuleTests.swift) tests the sensors' rule with made-up pictures, sounds and readings, on macOS and on Ubuntu. On a Mac the suite also builds the sensors with their installer in a temporary home folder, with a stand-in for `launchctl` and a profile for a DAC that does not exist, so macOS is not asked for the camera or the microphone.
 
-The [workflow](.github/workflows/check.yml) runs the same three commands on every push and pull request, on Ubuntu with Python 3.11, after installing the pinned dependencies in [`llm-box/requirements.txt`](llm-box/requirements.txt).
+The [workflow](.github/workflows/check.yml) runs the same three commands on every push and pull request, on Ubuntu with Python 3.9 and with 3.11, after installing the pinned dependencies in [`llm-box/requirements.txt`](llm-box/requirements.txt).
 
 When you change a parser pattern, use a captured log line as the fixture. A new table, view or column needs a gate test, as [CONTRIBUTING](CONTRIBUTING.md#boundaries-that-changes-must-keep) says.
 
