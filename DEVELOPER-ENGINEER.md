@@ -25,7 +25,7 @@ StreamWatch is three programs, and an optional fourth. The collector, the gate a
 | Program | Runs on | Started by | What it does |
 | --- | --- | --- | --- |
 | [`mac/collector.py`](mac/collector.py) | The Mac | The LaunchAgent `com.streamwatch.collector` | Observes Music's log, playback, the output device and RateCue's snapshot, and writes `~/streamwatch/streamwatch.db`. Standard library only. It needs no model. |
-| [`mac/readonly_gate.py`](mac/readonly_gate.py) | The Mac | `sshd`, as the forced command of the agent's key | Answers one request per connection: a read-only SQL query, or one diagnostic from an allowlist. |
+| [`mac/readonly_gate.py`](mac/readonly_gate.py) | The Mac | `sshd`, as the forced command of the agent's key | Answers one request per connection: a read-only SQL query on a copy of what the agent may read, or one diagnostic from an allowlist. |
 | [`mac/sensors`](mac/sensors), optional | The Mac | The LaunchAgent `com.streamwatch.sensors` | Reads a DAC's lights with a camera and its relay with a microphone, and adds rows to the collector's database. See [the DAC sensors](#the-dac-sensors). |
 | [`llm-box/agent.py`](llm-box/agent.py) | The model host | The systemd unit `streamwatch-agent` | Runs the research loop against a model, and keeps its own `agent.db`, `report.md` and `proposals/`. |
 
@@ -240,14 +240,16 @@ ssh -i <key> <mac-user>@<mac-host> "$(echo '{"op":"sql","query":"SELECT COUNT(*)
 ssh -i <key> <mac-user>@<mac-host> "$(echo '{"op":"cmd","argv":["sw_vers"]}' | base64)"
 ```
 
-**`sql`** accepts a single `SELECT` or `WITH` statement with no semicolon inside it. The database is opened read-only, with `PRAGMA query_only` on, and a SQLite authorizer refuses:
+**`sql`** accepts a single `SELECT` or `WITH` statement with no semicolon inside it. The question is not asked of the collector's database. The gate makes a copy in memory for each question, and asks it of that:
 
-- any read of a column named `name`, `artist`, `album`, `persistent_id`, `raw_json`, `from_persistent_id`, `to_persistent_id` or `predicted_persistent_id`. The check is on the column actually read, so an alias does not get around it;
-- any read of the private tables, except through the `prediction_metrics` view;
-- every write and schema action, `ATTACH` and `DETACH`;
-- the functions `load_extension`, `readfile` and `writefile`.
+- **What the copy has.** The tables and columns that `PERMITTED` in the gate lists, and the rows that the four views give at that moment, as tables of the same names. They are the tables and columns that the agent's own description of the database names, and a test holds the two together. A title, an artist, an album, a persistent ID, a snapshot's raw JSON, a device's name and the predictor's three tables (`prediction_events`, `track_format_cache`, `track_transitions`) are not in it.
+- **Its rows.** Every permitted table is there, and those that the question names have their rows, as the database has them at that moment. In every text the title of Music's `mediaFormatinfo` record is replaced, a file's address is left out, and the path of a home folder is shortened to `~` or `/Users/<user>`.
+- **The database itself** is attached for the copying alone, read-only, and detached before the question is compiled. The gate goes on only if one database is left then, in memory, with no file behind it.
+- **What a question may do** on the copy: select, read the copy's tables and `sqlite_master`, call functions and use a recursive table expression. Everything else is refused, whatever it is called: a pragma, also one written as a table, any other virtual table, a write, a transaction, another database, and the functions `load_extension`, `readfile` and `writefile`.
 
-A query is stopped after 20 seconds and returns at most 200 rows. Titles are redacted in the result as well, because rows stored by an older collector can still hold them.
+A question is stopped after 20 seconds, the copying included, and returns at most 200 rows. Where the database cannot be read, the answer says that and not SQLite's own words, which name the file's place.
+
+What a copy costs grows with the tables that a question names. **Seen** on one Mac with macOS 27.3.1, Python 3.9.6 and SQLite 3.54.0, on Dec 29, 2026, with a database of 82 MB: the agent's own page of 50 plays took 0.3 s, a question that names every table 1.0 s, and the gate's process used 116 MB at the most.
 
 **`cmd`** runs one of these and nothing else, with a 90-second timeout and output cut to 20,000 characters:
 
@@ -312,22 +314,22 @@ The model has 14 tools.
 | `github_read` | A file or directory from any public repo (the local mirror for watched repos), or an issue/PR with its comments | 60 requests/h without a token, 5000 with one |
 | `github_search` | GitHub search: `code`, `repositories`, `issues`, `commits`, with qualifiers such as `repo:` and `language:swift` | Code search **requires a token**; about 10 requests/min. The agent waits `GITHUB_MIN_INTERVAL` seconds between calls and backs off on rate limits |
 
-The mirrors live in `/opt/streamwatch/repos` and are refreshed hourly. When RateCue gets new commits, the agent lists them in its brief and opens a lead to check whether they change the observed behaviour. Public searches use pseudonymous `playback_id` values; track names, artists, albums, persistent IDs and device names are not exposed by the default SSH SQL view.
+The mirrors live in `/opt/streamwatch/repos` and are refreshed hourly. When RateCue gets new commits, the agent lists them in its brief and opens a lead to check whether they change the observed behaviour. Public searches use pseudonymous `playback_id` values; track names, artists, albums, persistent IDs and device names are not in the copy that SQL questions are asked of.
 
 ### The agent's database
 
-`agent.db` is SQLite and belongs to the agent alone: `findings`, `leads`, `searches` and `pages` (caches of what it has already looked up), `observations` (one row per play it has pulled, with its flags), `prediction_daily_observations`, `cycles`, `proposals` and a small key-value table. `report.md` and the files in `proposals/` are written from it.
+`agent.db` is SQLite and belongs to the agent alone: `findings`, `leads`, `searches` and `pages` (caches of what it has already looked up), `given_urls` (the addresses that results gave, which `fetch_url` takes), `observations` (one row per play it has pulled, with its flags), `prediction_daily_observations`, `cycles`, `proposals` and a small key-value table. `report.md` and the files in `proposals/` are written from it.
 
 ## What is kept from leaving
 
 Private data is stopped at each hop, on the assumption that the hop before may be older or misconfigured.
 
 - **At the collector.** Titles are redacted before a log line is stored.
-- **At the gate.** Track names, artists, albums, persistent IDs, device names and raw snapshots cannot be read, and titles are redacted again in every result.
+- **At the gate.** A SQL question is asked of a copy that has no track name, artist, album, persistent ID, device name or raw snapshot in it, and in which titles are replaced once more. A command's output has them replaced as well.
 - **At the agent, before the model.** Titles are redacted a third time. When the model endpoint is not local, a `log show` result is also reduced to the `com.apple.coremedia`, `com.apple.coreaudio` and `com.apple.audio` subsystems, and URL query strings in it are replaced. Music logs store, account and network activity too, and on a Mac with a log-privacy profile those lines hold account identifiers and addresses. An endpoint counts as local when it is a loopback, private, link-local or carrier-grade NAT address, `localhost`, a `.local` name or a bare host name. `LOG_SCOPE=all` or `LOG_SCOPE=playback` overrides the choice.
 - **Search queries.** A DuckDuckGo or GitHub search is refused if the query contains a local file URL, a path under `/Users` or `/home`, a UUID-like identifier, an IP address or an email address.
-- **Fetches.** Only public `http` and `https` URLs are fetched. The host name is resolved first, and the fetch is refused if any address is private, loopback, link-local, reserved or multicast. The connection is then made to the resolved address, so a second DNS answer cannot redirect it. No proxy is used. A redirect is not followed automatically: each hop is checked the same way, up to five. A page is limited to 3 MB.
-- **Credentials.** A model key lives only in the agent's environment. With `LLM_AUTH=anthropic-login` the agent asks the Anthropic CLI for a short-lived token instead, and nothing secret is written to the environment file.
+- **Fetches.** `fetch_url` takes an address only as a result gave it: a search result, a page or a file read before, with the same path and the same query. The model writes the address, and all of an address goes to its server, so one that the model put together is refused. The request is made to the address as the result gave it: capitals in a host's name, a port that need not be said and a fragment are the model's own and do not go out. What repeats the model's own words gives no address: an error that names what was asked for, a row of the database, a command's output, a finding, a folder's listing. `github_read` refuses a path with `.` or `..` in it. A page read before is read again from the agent's own database. Only public `http` and `https` URLs are fetched. The host name is resolved first, and the fetch is refused if any address is private, loopback, link-local, reserved or multicast. The connection is then made to the resolved address, so a second DNS answer cannot redirect it. No proxy is used. A redirect is not followed automatically: each hop is checked the same way, up to five. A page is limited to 3 MB.
+- **Credentials.** A model key lives only in the agent's environment. With `LLM_AUTH=anthropic-login` the agent asks the Anthropic CLI for a short-lived token instead, and nothing secret is written to the environment file. It sends that token to `https://api.anthropic.com` alone, and with any other `LLM_BASE_URL` it stops as it starts, before it asks for one.
 
 A fetched page is evidence, not instruction: the agent's system prompt tells the model to treat it that way, and nothing a page says can widen what the gate allows.
 
@@ -341,7 +343,7 @@ for script in llm-box/*.sh mac/*.sh; do bash -n "$script"; done
 python3 -m unittest discover -s tests -v
 ```
 
-[`tests/test_streamwatch.py`](tests/test_streamwatch.py) covers repeated-track detection, report association, competing lifecycle starts, stale device state, SQL privacy authorization, the agent-readable `track_formats` view, the log and CLI allowlists, the start of RateCue by its real path, forced-key replacement, both installers on the Mac with a stand-in for `launchctl`, redirect checks, external-query redaction and transcript trimming. The agent's tests stub the `openai` package when it is not installed.
+[`tests/test_streamwatch.py`](tests/test_streamwatch.py) covers repeated-track detection, report association, competing lifecycle starts, stale device state, the copy that SQL questions are asked of, the agent-readable `track_formats` view, the addresses that `fetch_url` takes, the login's one address, the log and CLI allowlists, the start of RateCue by its real path, forced-key replacement, both installers on the Mac with a stand-in for `launchctl`, redirect checks, external-query redaction and transcript trimming. The agent's tests stub the `openai` package when it is not installed.
 
 [`tests/SensorRuleTests.swift`](tests/SensorRuleTests.swift) tests the sensors' rule with made-up pictures, sounds and readings, on macOS and on Ubuntu. On a Mac the suite also builds the sensors with their installer in a temporary home folder, with a stand-in for `launchctl` and a profile for a DAC that does not exist, so macOS is not asked for the camera or the microphone.
 

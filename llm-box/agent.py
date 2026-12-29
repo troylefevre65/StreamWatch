@@ -33,7 +33,7 @@ import sys
 import time
 import urllib.request
 from datetime import datetime
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin, urlparse, urlsplit, urlunsplit
 
 from openai import OpenAI, Timeout
 
@@ -43,6 +43,8 @@ LLM_API_KEY = ENV("LLM_API_KEY", "ollama")
 # How the agent proves who it is. 'key' sends LLM_API_KEY. 'anthropic-login' asks the Anthropic CLI for
 # the access token of its login ('ant auth login') and renews it as it expires, so no key is stored.
 LLM_AUTH = ENV("LLM_AUTH", "key").strip().lower()
+# The one address the login's token is sent to. With any other LLM_BASE_URL the agent stops before it asks for one.
+ANTHROPIC_API_HOST = "api.anthropic.com"
 ANT_BIN = ENV("ANT_BIN", "")
 LOGIN_TOKEN_MAX_AGE = 600.0
 LLM_MODEL = ENV("LLM_MODEL", "qwen3:14b")
@@ -184,8 +186,9 @@ PLAYBACK_SCHEMA = """Playback database on the Mac (query with query_playback_db,
 - raw_log: id, ts, subsystem, category, message  (audio-related unified-log lines from the Music process, 30-day retention)
 - collector_health: ts, component, message
 
-Track identity and device names are intentionally unavailable through the SSH SQL gate. Use playback_id in findings
-and searches."""
+Track identity and device names are intentionally unavailable through the SSH SQL gate: a query is answered from a copy
+that holds the tables and columns above and nothing else. The views are plain tables there, and sqlite_master lists what
+there is. Use playback_id in findings and searches."""
 
 SYSTEM_PROMPT = f"""You are StreamWatch, an autonomous research agent. Purpose: improve RateCue (github.com/{RATECUE_REPO}), the
 user's macOS menu bar app and CLI that shows Apple Music's sample rate and estimated bit depth with evidence provenance.
@@ -198,8 +201,9 @@ Evidence sources:
 2. Code: repo_grep and repo_history search local git mirrors of {', '.join(WATCH_REPOS)} (fast, unlimited, full history);
    github_read reads files, directories or issues from any GitHub repo; github_search searches all of GitHub (code,
    repositories, issues, commits) and is rate-limited.
-3. Public knowledge: ddg_search (DuckDuckGo) then fetch_url. Prefer primary sources: Apple documentation, Apple Developer
-   Forums, source code, technical write-ups. Treat forum claims as low confidence until corroborated.
+3. Public knowledge: ddg_search (DuckDuckGo) then fetch_url. fetch_url reads only a URL that a result gave you, written
+   exactly as it was given. Prefer primary sources: Apple documentation, Apple Developer Forums, source code, technical
+   write-ups. Treat forum claims as low confidence until corroborated.
 
 {PLAYBACK_SCHEMA}
 
@@ -231,11 +235,15 @@ TOOLS = [
      "parameters": {"type": "object", "properties": {
          "query": {"type": "string"},
          "max_results": {"type": "integer", "description": "1-10, default 8"}}, "required": ["query"]}},
-    {"name": "fetch_url", "description": "Fetch a web page and return its main text. Use offset to read further into long pages.",
+    {"name": "fetch_url", "description": (
+        "Fetch a web page and return its main text. The URL must be one that a result gave you (a search result, a page "
+        "or a file read before), exactly as written there. Use offset to read further into long pages."),
      "parameters": {"type": "object", "properties": {
          "url": {"type": "string"},
          "offset": {"type": "integer", "description": "character offset, default 0"}}, "required": ["url"]}},
-    {"name": "query_playback_db", "description": "Run one read-only SELECT/WITH query on the Mac's playback database (max 200 rows).",
+    {"name": "query_playback_db", "description": (
+        "Run one read-only SELECT/WITH query on the tables and columns listed above, as the Mac's playback database has "
+        "them at that moment (max 200 rows). Nothing else of the database can be asked for."),
      "parameters": {"type": "object", "properties": {"sql": {"type": "string"}}, "required": ["sql"]}},
     {"name": "run_mac_command", "description": (
         "Run a read-only diagnostic command on the collection appliance, as an argv list. Allowed: 'log show' with --last <=3h or "
@@ -528,6 +536,7 @@ class KB:
         status TEXT DEFAULT 'open', attempts INTEGER DEFAULT 0, notes TEXT, updated REAL);
     CREATE TABLE IF NOT EXISTS searches(norm TEXT PRIMARY KEY, query TEXT, ts REAL, results TEXT);
     CREATE TABLE IF NOT EXISTS pages(url TEXT PRIMARY KEY, ts REAL, text TEXT);
+    CREATE TABLE IF NOT EXISTS given_urls(url TEXT PRIMARY KEY, ts REAL, tool TEXT);
     CREATE TABLE IF NOT EXISTS observations(playback_id INTEGER PRIMARY KEY, ts REAL, data TEXT, flags TEXT);
     CREATE TABLE IF NOT EXISTS prediction_daily_observations(
         metric_date TEXT NOT NULL, horizon INTEGER NOT NULL, ts REAL, data TEXT,
@@ -617,8 +626,26 @@ def anthropic_cli():
     return None
 
 
+def login_endpoint_issue(url):
+    """Why the login may not sign requests to this endpoint, or None. Its token is Anthropic's to see and nobody
+    else's, so it goes to https://api.anthropic.com alone."""
+    try:
+        parts = urlsplit(str(url or ""))
+        fits = (parts.scheme.lower() == "https" and (parts.hostname or "").lower() == ANTHROPIC_API_HOST
+                and parts.port in (None, 443) and not parts.username and not parts.password)
+    except ValueError:
+        fits = False
+    if fits:
+        return None
+    return (f"LLM_AUTH=anthropic-login signs requests to https://{ANTHROPIC_API_HOST} alone, and LLM_BASE_URL "
+            "names another address; set LLM_BASE_URL to it, or LLM_AUTH=key with that endpoint's own key")
+
+
 def login_token():
     """A current access token from the Anthropic CLI's login. The CLI renews it when it is close to expiry."""
+    issue = login_endpoint_issue(LLM_BASE_URL)
+    if issue:
+        raise LLMRefused(issue)
     binary = anthropic_cli()
     if not binary:
         raise LLMRefused("LLM_AUTH=anthropic-login needs the Anthropic CLI ('ant'), which was not found")
@@ -895,6 +922,64 @@ def shell_title(title):
     return shlex.quote(" ".join(str(title).replace("`", "'").split()))
 
 
+# An address in a text, and a link in a page.
+GIVEN_URL = re.compile(r"https?://[^\s<>\"'`\\^{}|]+")
+PAGE_LINK = re.compile(r"""(?is)<a\b[^>]*?\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""")
+# How many addresses one result can add. A page with more links than that is a list, and its first ones do.
+MAX_GIVEN = 2000
+NOT_GIVEN = ("Refused: fetch_url reads an address only as a result gave it: a search result (ddg_search, "
+             "github_search), a page read before, or a file or issue read with github_read, repo_grep or repo_history. "
+             "Search first, then use the result's URL exactly as it is written.")
+
+
+def same_address(url):
+    """An address as it is compared with those that results gave, or None for what is no web address. The scheme and
+    the host count in small letters, and a fragment does not count. The path and the query count as they are
+    written: an address with another query is another address."""
+    try:
+        parts = urlsplit(str(url or "").strip())
+        scheme, host, port = parts.scheme.lower(), (parts.hostname or "").lower(), parts.port
+    except ValueError:
+        return None
+    if scheme not in ("http", "https") or not host or parts.username or parts.password:
+        return None
+    if ":" in host:
+        host = f"[{host}]"
+    if port and port != {"http": 80, "https": 443}[scheme]:
+        host += f":{port}"
+    return urlunsplit((scheme, host, parts.path or "/", parts.query, ""))
+
+
+def addresses_in(text):
+    """The web addresses written in a text, without the punctuation that ends a sentence after them."""
+    found = []
+    for match in GIVEN_URL.finditer(text or ""):
+        url = match.group(0).rstrip(".,;:!?*")
+        while url and url[-1] in ")]" and url.count(url[-1]) > url.count("(" if url[-1] == ")" else "["):
+            url = url[:-1].rstrip(".,;:!?*")
+        found.append(url)
+    return found
+
+
+def is_listing(text):
+    """Whether a text is a folder's listing as github_read writes it."""
+    lines = (text or "").splitlines()
+    return bool(lines) and all(line.startswith(("dir ", "file ")) for line in lines)
+
+
+def page_links(base, html):
+    """Where a page's links lead, as a browser would take them from the page's own address."""
+    import html as htmllib
+    links = []
+    for match in PAGE_LINK.finditer(html or ""):
+        href = htmllib.unescape(next(group for group in match.groups() if group is not None)).strip()
+        try:
+            links.append(urljoin(base, href))
+        except ValueError:
+            continue
+    return links
+
+
 def html_to_text(html):
     html = re.sub(r"(?is)<(script|style|noscript|nav|footer|header)[^>]*>.*?</\1>", " ", html)
     text = re.sub(r"(?s)<[^>]+>", " ", html)
@@ -920,6 +1005,24 @@ class Agent:
         self.cycle_findings = []
 
     # ---------------------------------------------------------------- tools
+    def give(self, tool, urls):
+        """Remembers addresses that a tool's result gave: fetch_url reads those and no other. Only what came from
+        outside is handed in here, a search engine's results, a page, a file. Never a text the model wrote or one
+        that repeats the model's words, such as an error naming what was asked for: an address in there would be
+        the model's own, and whatever it had put into it would go to that address's server."""
+        now, rows = time.time(), []
+        for url in list(urls)[:MAX_GIVEN]:
+            address = same_address(url)
+            if address:
+                rows.append((address, now, tool))
+        if rows:
+            self.kb.db.executemany("INSERT OR IGNORE INTO given_urls(url, ts, tool) VALUES(?,?,?)", rows)
+            self.kb.db.commit()
+
+    def was_given(self, url):
+        address = same_address(url)
+        return bool(address and self.kb.db.execute("SELECT 1 FROM given_urls WHERE url=?", (address,)).fetchone())
+
     def t_ddg_search(self, query, max_results=8):
         private = public_query_issue(query)
         if private:
@@ -928,6 +1031,7 @@ class Agent:
         row = self.kb.db.execute("SELECT ts, results FROM searches WHERE norm=?", (norm,)).fetchone()
         if row:
             when = datetime.fromtimestamp(row["ts"]).strftime("%Y-%m-%d")
+            self.give("ddg_search", addresses_in(row["results"]))
             return f"(Already searched on {when}; cached results. Try a different angle.)\n{row['results']}"
         n = max(1, min(10, int(max_results or 8)))
         engines = [("duckduckgo", duckduckgo_search)]
@@ -966,29 +1070,39 @@ class Agent:
         text = (f"[via {used}]\n" if used != "duckduckgo" else "") + "\n".join(lines)
         self.kb.x("INSERT OR REPLACE INTO searches(norm, query, ts, results) VALUES(?,?,?,?)",
                   (norm, query, time.time(), text))
+        self.give("ddg_search", addresses_in(text))
         return text
 
     def t_fetch_url(self, url, offset=0):
         offset = max(0, int(offset or 0))
         row = self.kb.db.execute("SELECT text FROM pages WHERE url=?", (url,)).fetchone()
         if row:
-            text = row["text"]
+            text = row["text"]  # Read before: nothing is asked of anybody.
         else:
-            text = None
+            # The model writes the address, and all of an address goes to its server. One that a result gave carries
+            # nothing of the model's own. It goes out as it was given, not as it is written here: capitals in a host's
+            # name and a port that need not be said would be the model's own, too.
+            address = same_address(url)
+            if not address or not self.was_given(address):
+                return NOT_GIVEN
             try:
-                _, html = fetch_public_url(url)
-                import trafilatura
-                if html:
-                    text = trafilatura.extract(html, include_comments=True, include_tables=True) or html_to_text(html)
-            except ImportError:
-                _, html = fetch_public_url(url)
-                text = html_to_text(html)
+                final, html = fetch_public_url(address)
             except ValueError as e:
                 return f"Refused or could not fetch URL: {e}"
+            text = None
+            if html:
+                try:
+                    import trafilatura
+                    text = trafilatura.extract(html, include_comments=True, include_tables=True)
+                except ImportError:
+                    pass
+                text = text or html_to_text(html)
             if not text:
                 return "Could not fetch or extract text from that URL."
             text = text[:200_000]
             self.kb.x("INSERT OR REPLACE INTO pages(url, ts, text) VALUES(?,?,?)", (url, time.time(), text))
+            self.give("fetch_url", [final] + page_links(final, html))
+        self.give("fetch_url", addresses_in(text))
         chunk = text[offset:offset + PAGE_WINDOW]
         more = len(text) > offset + PAGE_WINDOW
         tail = f"\n[... {len(text) - offset - PAGE_WINDOW} more chars; call fetch_url with offset={offset + PAGE_WINDOW}]" if more else ""
@@ -1046,6 +1160,7 @@ class Agent:
         key = f"gh:{kind}:{page}:{' '.join(query.lower().split())}"
         row = self.kb.db.execute("SELECT ts, results FROM searches WHERE norm=?", (key,)).fetchone()
         if row:
+            self.give("github_search", addresses_in(row["results"]))
             return f"(Already searched on {datetime.fromtimestamp(row['ts']):%Y-%m-%d}; cached.)\n{row['results']}"
         busy = self._github_ready()
         if busy:
@@ -1060,6 +1175,7 @@ class Agent:
         text = format_github_results(kind, data)
         self.kb.x("INSERT OR REPLACE INTO searches(norm, query, ts, results) VALUES(?,?,?,?)",
                   (key, f"github {kind}: {query}", time.time(), text))
+        self.give("github_search", addresses_in(text))
         return text
 
     def _read_mirror(self, name, path):
@@ -1069,8 +1185,10 @@ class Agent:
             return f"Refused: {path!r} is outside the repository."
         if os.path.isdir(full):
             entries = sorted(e for e in os.listdir(full) if e != ".git")
+            # The folder's own path, not the words it was asked for with.
+            inside = os.path.relpath(full, root).replace(os.sep, "/")
             return "\n".join(f"{'dir ' if os.path.isdir(os.path.join(full, e)) else 'file'} "
-                             f"{(path.rstrip('/') + '/' if path else '') + e}" for e in entries) or "(empty directory)"
+                             f"{('' if inside == '.' else inside + '/') + e}" for e in entries) or "(empty directory)"
         if not os.path.isfile(full):
             return None
         with open(full, "rb") as fh:
@@ -1081,6 +1199,8 @@ class Agent:
         if not re.fullmatch(r"[\w.-]+/[\w.-]+", repo):
             return "repo must be 'owner/name'."
         offset, path = max(0, int(offset or 0)), str(path or "").strip("/")
+        if any(part in (".", "..") for part in path.split("/")):
+            return "Refused: write the path from the repository's top, without '.' and '..' in it."
         key = f"gh://{repo}#{int(issue)}" if issue else f"gh://{repo}/{path}@{ref or ''}"
         text = None
         mirror = [n for n in WATCH_REPOS if n.lower() == repo.lower()]
@@ -1125,6 +1245,10 @@ class Agent:
                 return f"GitHub read failed: {e}"
             text = text[:400_000]
             self.kb.x("INSERT OR REPLACE INTO pages(url, ts, text) VALUES(?,?,?)", (key, time.time(), text))
+        # What a file or an issue says, before the line that names it. A folder's listing gives none: its lines are
+        # names, with the path that was asked for in front of them.
+        if not is_listing(text):
+            self.give("github_read", addresses_in(text))
         label = key or f"{repo}/{path} (local mirror)"
         chunk = text[offset:offset + PAGE_WINDOW]
         tail = (f"\n[... {len(text) - offset - PAGE_WINDOW} more chars; call github_read with offset="
@@ -1157,6 +1281,7 @@ class Agent:
                 out.append(f"{name}: git grep error: {res.stderr.strip()[:300]}")
                 continue
             out += [f"{name}:{line[:300]}" for line in res.stdout.splitlines()]
+            self.give("repo_grep", addresses_in(res.stdout))  # What the files say. Not git's errors: they repeat the pattern.
         if not out:
             return "No matches."
         text = "\n".join(out)
@@ -1175,6 +1300,8 @@ class Agent:
             res = self.repos.git(["show", "--stat", "--patch", "--date=short", "--format=%H%n%an %ad%n%n%B", show],
                                  cwd=cwd, timeout=60)
             text = res.stdout if res.returncode == 0 else f"git show failed: {res.stderr.strip()[:300]}"
+            if res.returncode == 0:
+                self.give("repo_history", addresses_in(text[:12000]))
             return text[:12000] + ("\n[... diff truncated; use path filters or github_read]" if len(text) > 12000 else "")
         args = ["log", "--date=short", "--format=%h %ad %s", "-n", str(max(1, min(200, int(limit or 30))))]
         if grep:
@@ -1186,6 +1313,7 @@ class Agent:
         res = self.repos.git(args, cwd=cwd, timeout=60)
         if res.returncode != 0:
             return f"git log failed: {res.stderr.strip()[:300]}"
+        self.give("repo_history", addresses_in(res.stdout))
         return res.stdout.strip() or "No matching commits."
 
     def _write_proposal(self, pid):

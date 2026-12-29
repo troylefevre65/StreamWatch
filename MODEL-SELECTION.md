@@ -7,7 +7,7 @@ RateCue appliance.
 
 ## Switching models
 
-The agent takes five settings from its environment file: `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL`, `NO_THINK` and `CYCLE_PAUSE`, plus `LOG_SCOPE` for what it may send and `LLM_AUTH` for how it signs in (`key`, or `anthropic-login` to use the Anthropic CLI's login with no stored key). Any OpenAI-compatible endpoint works: Ollama, LM Studio, a llama.cpp server, or a hosted API such as Claude (`https://api.anthropic.com/v1`), OpenAI or OpenRouter. Change them and restart the agent.
+The agent takes five settings from its environment file: `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL`, `NO_THINK` and `CYCLE_PAUSE`, plus `LOG_SCOPE` for what it may send and `LLM_AUTH` for how it signs in (`key`, or `anthropic-login` to use the Anthropic CLI's login with no stored key; the login works with `https://api.anthropic.com` alone). Any OpenAI-compatible endpoint works: Ollama, LM Studio, a llama.cpp server, or a hosted API such as Claude (`https://api.anthropic.com/v1`), OpenAI or OpenRouter. Change them and restart the agent.
 
 When the agent runs on the Mac beside RateCue, RateCue does this for you. **Advanced Diagnostics → Developer Mode → Agent Model** keeps a list of models, holds API keys in the Keychain, rewrites those settings when you select one, and restarts the agent. `RateCue developer model list | check | add | edit | use | models | remove` is the same thing from a shell, with Developer Mode on. It does not touch `AGENT_DB` or `REPORT_PATH`, so a switched model continues the same knowledge base; give a comparison run its own database as described under [Prepare a repeatable evaluation](#prepare-a-repeatable-evaluation).
 

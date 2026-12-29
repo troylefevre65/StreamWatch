@@ -6,7 +6,7 @@
   <a href="https://github.com/troylefevre65/StreamWatch/actions/workflows/check.yml"><img src="https://github.com/troylefevre65/StreamWatch/actions/workflows/check.yml/badge.svg" alt="checks"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--only-blue.svg" alt="License: GPL-3.0-only"></a>
   <img src="https://img.shields.io/badge/python-3.9%2B-lightgrey.svg" alt="Python 3.9 or later">
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-0.6.0-informational.svg" alt="Version 0.6.0"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-0.6.1-informational.svg" alt="Version 0.6.1"></a>
 </p>
 
 <p align="center">
@@ -141,7 +141,7 @@ The proposals and the scorecard appear at the top of `report.md`.
    ```
 
 The agent's key is locked to `readonly_gate.py` (`command=...,restrict` in `authorized_keys`). It can only:
-- run read-only SQL against the collector database; SQLite authorization blocks track names, artists, albums, persistent IDs and raw JSON snapshots, including aliases;
+- run read-only SQL against a copy that the gate makes of the permitted tables and columns of the collector database; track names, artists, albums, persistent IDs, device names and raw JSON snapshots are not in the copy;
 - run `log show` for the exact Music-process predicate (with `--last` up to 3 h, or `--start`/`--end` up to 3 h apart; no archives or files);
 - run `system_profiler SPAudioDataType -json` (with identity-bearing fields removed), `pmset -g` and `sw_vers`;
 - run these RateCue CLI commands: `menu-status`, `log-format`, `decoder-status`, `--version`, `version`, `--help` and `first-track-trace export`. The last answers only from a RateCue that was started with `RATECUE_FIRST_TRACK_TRACE=1`.
@@ -222,7 +222,7 @@ To enable code search, create a [fine-grained token](https://github.com/settings
 
 ## Validation
 
-Run `python3 -m unittest discover -s tests -v` after a change. The tests cover repeated-track detection, report association, competing lifecycle starts, stale device state, SQL privacy authorization, the agent-readable `track_formats` view, log/CLI allowlists, forced-key replacement, the DAC sensors' rule, redirect checks, external-query redaction and transcript trimming. GitHub Actions runs these tests plus Python and shell syntax validation. Python dependencies are pinned in `llm-box/requirements.txt`.
+Run `python3 -m unittest discover -s tests -v` after a change. The tests cover repeated-track detection, report association, competing lifecycle starts, stale device state, the copy that SQL questions are asked of, the agent-readable `track_formats` view, log/CLI allowlists, forced-key replacement, the DAC sensors' rule, redirect checks, external-query redaction and transcript trimming. GitHub Actions runs these tests plus Python and shell syntax validation. Python dependencies are pinned in `llm-box/requirements.txt`.
 
 See [OPERATIONS.md](OPERATIONS.md) for service smoke tests, troubleshooting, upgrades and a 72-hour evidence capture, and [SECURITY.md](SECURITY.md) for trust boundaries and reporting.
 

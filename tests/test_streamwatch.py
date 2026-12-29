@@ -1781,6 +1781,9 @@ class AgentTests(unittest.TestCase):
             ran["argv"], ran["env"] = argv, kwargs["env"]
             return types.SimpleNamespace(returncode=0, stdout="sk-ant-oat01-example\n", stderr="")
 
+        anthropic = mock.patch.object(agent, "LLM_BASE_URL", "https://api.anthropic.com/v1")
+        anthropic.start()
+        self.addCleanup(anthropic.stop)
         with mock.patch.object(agent, "anthropic_cli", lambda: "/opt/homebrew/bin/ant"), \
                 mock.patch.object(agent.subprocess, "run", fake_run), \
                 mock.patch.dict(agent.os.environ, {"ANTHROPIC_API_KEY": "stale", "ANTHROPIC_AUTH_TOKEN": "stale"}):
@@ -2328,6 +2331,453 @@ class AgentTests(unittest.TestCase):
             connection.connect()
         create.assert_called_once_with(("93.184.216.34", 80), 3, None)
         self.assertIs(connection.sock, sock)
+
+
+class CopyForTheAgentTests(unittest.TestCase):
+    """The gate asks the agent's question of a copy that holds the permitted tables and columns, and nothing else of the
+    collector's database. What is not in the copy cannot be asked for, in whatever words."""
+
+    PRIVATE = ("PRIVATE-TITLE", "PRIVATE-ARTIST", "PRIVATE-ALBUM", "PRIVATEID", "PRIVATE-DEVICE", "PRIVATE-UID",
+               "PRIVATE-JSON", "PRIVATE-LOGGED", "privateaccount")
+    LOGGED = "play> cm>> mediaFormatinfo 'PRIVATE-LOGGED' , audioCapabilities: 0x0 -> 0x4, asbdSampleRate = 44.1 kHz"
+    EVERY_TABLE = "SELECT 1 FROM " + ", ".join(gate.PERMITTED)
+
+    def database(self, temp):
+        """A collector's database with something private in every place that has room for it."""
+        path = str(pathlib.Path(temp) / "streamwatch.db")
+        if os.path.exists(path):
+            return path
+        store, now = collector.Store(path), time.time()
+        for place in range(3):
+            store.insert("playback_events", ts=now - 900 + place * 300, kind="track_start", state="playing",
+                         name="PRIVATE-TITLE", artist="PRIVATE-ARTIST", album="PRIVATE-ALBUM",
+                         persistent_id=f"PRIVATEID{place}", duration=200.0, position=0.0, track_class="URL track")
+        store.insert("track_transitions", from_persistent_id="PRIVATEID0", to_persistent_id="PRIVATEID1",
+                     observations=3, last_seen=now)
+        store.insert("track_format_cache", persistent_id="PRIVATEID0", playback_id=1, observed_at=now,
+                     sample_rate_hz=44100.0, bit_depth=16, sources="music.fpfs_report")
+        store.insert("prediction_events", predicted_at=now, anchor_playback_id=1, horizon=1,
+                     from_persistent_id="PRIVATEID0", predicted_persistent_id="PRIVATEID1", transition_observations=3,
+                     sequence_confidence=0.5)
+        store.insert("device_state", ts=now, name="PRIVATE-DEVICE", sample_rate_hz=44100.0, transport="USB",
+                     output_channels=2, raw_json='{"uid": "PRIVATE-UID"}')
+        store.insert("ratecue_status", ts=now, snapshot_ts=now, pid=4242, menu_title="44.1 kHz",
+                     publication_status="published", raw_json='{"track": "PRIVATE-JSON"}')
+        # Records from before the collector replaced the title itself, and a message of its own that names a file.
+        store.insert("raw_log", ts=now, subsystem="com.apple.Music", category="ampplay", message=self.LOGGED)
+        store.insert("format_events", ts=now, source="music.audioCapabilities", priority=1, sample_rate_hz=44100.0,
+                     raw_message=self.LOGGED)
+        store.insert("lifecycle_events", ts=now, lifecycle="I/ABC.01", kind="report", sample_rate_hz=44100.0,
+                     bit_depth=16, raw_message=self.LOGGED)
+        store.insert("collector_health", ts=now, component="ratecue",
+                     message="could not read /Users/privateaccount/Library/Application Support/RateCue/menu-status.json")
+        store.insert("queue_predictions", ts=now, lifecycle="I/ABC.01", stage="queued", sample_rate_hz=44100.0, bit_depth=16)
+        store.conn.close()
+        return path
+
+    def asked(self, temp, query):
+        with mock.patch.object(gate, "DB_PATH", self.database(temp)), \
+                mock.patch.object(gate, "HOME", "/Users/privateaccount"):
+            return gate.run_sql(query)
+
+    def test_the_copy_holds_the_permitted_tables_and_columns_and_nothing_else(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = self.database(temp)
+            with mock.patch.object(gate, "DB_PATH", path), mock.patch.object(gate, "HOME", "/Users/privateaccount"):
+                copy = gate.copy_for(self.EVERY_TABLE, time.time() + 20)
+            self.addCleanup(copy.close)
+            # One database, in memory, with no file behind it: the collector's is gone again.
+            self.assertEqual([(row[1], row[2]) for row in copy.execute("PRAGMA database_list")], [("main", "")])
+            tables = [row[0] for row in copy.execute("SELECT name FROM sqlite_master WHERE type = 'table'")]
+            self.assertEqual(sorted(tables), sorted(gate.PERMITTED))
+            self.assertEqual(copy.execute("SELECT count(*) FROM sqlite_master WHERE type NOT IN ('table', 'index')").fetchone()[0], 0)
+            for table in tables:
+                columns = tuple(row[1] for row in copy.execute(f"PRAGMA table_info({table})"))
+                self.assertEqual(columns, gate.PERMITTED[table], table)
+            # Every table with rows in the made-up database has them in the copy.
+            for table in ("raw_log", "format_events", "lifecycle_events", "ratecue_status", "playback_events",
+                          "queue_predictions", "device_state", "collector_health", "track_formats", "prediction_metrics"):
+                self.assertGreater(copy.execute(f"SELECT count(*) FROM {table}").fetchone()[0], 0, table)
+            # All of the copy as text, its own description included: nothing private is anywhere in it.
+            everything = "\n".join(copy.iterdump())
+            for private in self.PRIVATE + (temp, path):
+                self.assertNotIn(private, everything)
+            # What was replaced is said so, and the rest of a record is kept.
+            self.assertEqual(copy.execute("SELECT message FROM raw_log").fetchone()[0], self.LOGGED.replace("PRIVATE-LOGGED", "<title>"))
+            self.assertIn("mediaFormatinfo '<title>' , audioCapabilities", copy.execute("SELECT raw_message FROM format_events").fetchone()[0])
+            self.assertEqual(copy.execute("SELECT message FROM collector_health").fetchone()[0],
+                             "could not read ~/Library/Application Support/RateCue/menu-status.json")
+            # A key stays a key, so a question by its number is as quick as before.
+            self.assertEqual([row[5] for row in copy.execute("PRAGMA table_info(raw_log)")], [1, 0, 0, 0, 0])
+
+    def test_a_table_the_question_does_not_name_is_there_and_empty(self):
+        with tempfile.TemporaryDirectory() as temp:
+            with mock.patch.object(gate, "DB_PATH", self.database(temp)):
+                copy = gate.copy_for("SELECT count(*) FROM playback_events", time.time() + 20)
+            self.addCleanup(copy.close)
+            self.assertEqual(copy.execute("SELECT count(*) FROM playback_events").fetchone()[0], 3)
+            self.assertEqual(copy.execute("SELECT count(*) FROM raw_log").fetchone()[0], 0)
+            self.assertEqual(copy.execute("SELECT count(*) FROM track_formats").fetchone()[0], 0)
+        self.assertEqual(gate._reads("select * from Track_Formats t join [raw_log] r on 1"), {"track_formats", "raw_log"})
+        # A longer name that ends in a shorter one is that table alone.
+        self.assertEqual(gate._reads("SELECT * FROM queue_prediction_metrics"), {"queue_prediction_metrics"})
+        self.assertEqual(gate._reads("SELECT 1"), set())
+
+    def test_no_way_of_asking_finds_what_is_not_in_the_copy(self):
+        questions = {
+            # Each of these gave something private before the copy: a title, an artist, an identifier, rows of a
+            # private table, or the place of the database with the account's name in it.
+            "the column of a full join": "SELECT name FROM (SELECT 1 AS name) FULL JOIN playback_events USING (name)",
+            "two of them": "SELECT artist, persistent_id FROM (SELECT 1 AS artist, 2 AS persistent_id) "
+                           "FULL JOIN playback_events USING (artist, persistent_id)",
+            "a table expression with the view's name": "WITH prediction_metrics AS (SELECT anchor_playback_id, predicted_at, "
+                                                       "outcome FROM prediction_events) SELECT * FROM prediction_metrics",
+            "the two together": "WITH prediction_metrics AS (SELECT from_persistent_id FROM (SELECT 1 AS from_persistent_id) "
+                                "FULL JOIN track_transitions USING (from_persistent_id)) SELECT * FROM prediction_metrics",
+            "the database's pages": "SELECT data FROM sqlite_dbpage",
+            "the pages, searched": "SELECT count(*), sum(instr(data, 'PRIVATE-TITLE') > 0) FROM sqlite_dbpage",
+            "the database's place": "SELECT file FROM pragma_database_list",
+            "a title cut out of its record": "SELECT substr(message, instr(message, 'mediaFormatinfo') + 17, 14) FROM raw_log",
+            "a title as numbers": "SELECT hex(message), hex(raw_message) FROM raw_log, format_events",
+            # And more of the kind.
+            "plain": "SELECT name, artist, album, persistent_id FROM playback_events",
+            "all of it": "SELECT * FROM playback_events",
+            "a device": "SELECT * FROM device_state",
+            "a snapshot": "SELECT * FROM ratecue_status",
+            "the collector's own messages": "SELECT * FROM collector_health",
+            "a private table": "SELECT * FROM track_format_cache",
+            "another": "SELECT * FROM track_transitions",
+            "by its database": "SELECT * FROM collector.playback_events",
+            "by main": "SELECT name FROM main.playback_events",
+            "what the tables are": "SELECT * FROM sqlite_master",
+            "a column's description": "SELECT * FROM pragma_table_info('playback_events')",
+            "a pragma": "SELECT * FROM pragma_table_xinfo('prediction_events')",
+            "the temporary tables": "SELECT * FROM sqlite_temp_master",
+            "sizes": "SELECT * FROM dbstat",
+            "the cleaner itself": "SELECT streamwatch_clean('x')",
+            "every log line": "SELECT group_concat(message, char(10)) FROM raw_log",
+            "every record": "SELECT group_concat(raw_message || lifecycle, char(10)) FROM lifecycle_events",
+        }
+        refused = ("the column of a full join", "two of them", "a table expression with the view's name", "the two together",
+                   "the database's pages", "the pages, searched", "the database's place", "plain", "a private table", "another",
+                   "by its database", "by main", "a column's description", "a pragma", "the temporary tables", "sizes",
+                   "the cleaner itself")
+        with tempfile.TemporaryDirectory() as temp:
+            for label, query in questions.items():
+                answer = self.asked(temp, query)
+                said = json.dumps(answer, default=str)
+                for private in self.PRIVATE + (temp,):
+                    self.assertNotIn(private, said, label)
+                self.assertEqual(answer["ok"], label not in refused, f"{label}: {said[:200]}")
+            # Only a question is taken at all.
+            for query in ("ATTACH DATABASE 'x' AS y", "PRAGMA database_list", "SELECT 1; SELECT 2",
+                          "INSERT INTO raw_log(ts) VALUES(1)", "DELETE FROM raw_log", "CREATE TABLE x(y)"):
+                self.assertIn("only a single SELECT/WITH", self.asked(temp, query).get("error", ""), query)
+            # A question that would change the copy is refused too, though nothing of it is kept.
+            for query in ("WITH x AS (SELECT 1) INSERT INTO raw_log(ts) SELECT 1 FROM x",
+                          "WITH x AS (SELECT 1) DELETE FROM raw_log", "WITH x AS (SELECT 1) UPDATE raw_log SET ts = 0"):
+                self.assertFalse(self.asked(temp, query)["ok"], query)
+
+    def test_what_the_agent_asks_is_answered_as_the_database_has_it(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = self.database(temp)
+            own = sqlite3.connect(path)
+            self.addCleanup(own.close)
+            with mock.patch.object(gate, "DB_PATH", path):
+                for table, columns in gate.PERMITTED.items():
+                    if table in ("raw_log", "format_events", "lifecycle_events", "collector_health"):
+                        continue  # Their texts are changed, and held by the test of the copy.
+                    order = ", ".join(str(place) for place in range(1, len(columns) + 1))
+                    query = f"SELECT {', '.join(columns)} FROM {table} ORDER BY {order}"
+                    answer = gate.run_sql(query)
+                    self.assertTrue(answer["ok"], f"{table}: {answer.get('error')}")
+                    self.assertEqual(answer["columns"], list(columns))
+                    self.assertEqual(answer["rows"], own.execute(query).fetchall(), table)
+                # The questions the agent itself asks in every cycle, and some shapes a model writes.
+                for query in (
+                        "SELECT *, CAST(strftime('%s', 'now') AS REAL) AS mac_now FROM track_formats WHERE playback_id > 0 "
+                        "ORDER BY playback_id LIMIT 50",
+                        "SELECT * FROM prediction_metrics ORDER BY metric_date DESC, horizon LIMIT 200",
+                        "SELECT outcome, rate_hz, light_rate_hz, count(*) AS checks, max(ts) AS latest FROM dac_checks "
+                        "GROUP BY outcome, rate_hz, light_rate_hz",
+                        "SELECT count(*) FROM raw_log",
+                        "SELECT 1 FROM lifecycle_events LIMIT 1",
+                        "SELECT EXISTS (SELECT 1 FROM format_events)",
+                        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3) SELECT sum(i) FROM n",
+                        "SELECT t.playback_id, e.kind FROM track_formats t LEFT JOIN lifecycle_events e "
+                        "ON e.ts BETWEEN t.started - 5 AND t.started + 5",
+                        "SELECT name, sql FROM sqlite_master WHERE type = 'table' ORDER BY name",
+                        "SELECT datetime(ts, 'unixepoch', 'localtime'), round(avg(sample_rate_hz) OVER (ORDER BY ts), 1) "
+                        "FROM format_events"):
+                    answer = gate.run_sql(query)
+                    self.assertTrue(answer["ok"], f"{query}: {answer.get('error')}")
+                self.assertEqual(gate.run_sql("SELECT count(*) FROM raw_log")["rows"], [(1,)])
+                # The copy is of the moment of the question: what the collector writes next is in the next answer.
+                own.execute("INSERT INTO raw_log(ts, subsystem, category, message) VALUES(1, 'a', 'b', 'c')")
+                own.commit()
+                self.assertEqual(gate.run_sql("SELECT count(*) FROM raw_log")["rows"], [(2,)])
+
+    def test_a_database_from_before_a_table_says_so_and_one_that_is_not_there_is_an_error(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = self.database(temp)
+            own = sqlite3.connect(path)
+            own.execute("DROP TABLE dac_checks")
+            own.commit()
+            own.close()
+            with mock.patch.object(gate, "DB_PATH", path):
+                self.assertIn("no such table: dac_checks", gate.run_sql("SELECT * FROM dac_checks")["error"])
+                self.assertTrue(gate.run_sql("SELECT count(*) FROM raw_log")["ok"])
+            # No database at all: the answer says so, and not where it was looked for.
+            with mock.patch.object(gate, "DB_PATH", str(pathlib.Path(temp) / "none.db")):
+                self.assertEqual(gate.run_sql("SELECT 1"), {"ok": False, "error": "the collector database could not be read"})
+            # One that takes too long to copy is given up, and that is said. SQLite is asked about the time after
+            # every ten thousand of its steps, so it takes some rows to come that far.
+            own = sqlite3.connect(path)
+            own.executemany("INSERT INTO raw_log(ts, subsystem, category, message) VALUES(?, 'a', 'b', 'c')",
+                            ((float(place),) for place in range(20000)))
+            own.commit()
+            own.close()
+            with mock.patch.object(gate, "DB_PATH", path), mock.patch.object(gate, "SQL_TIMEOUT", -1):
+                self.assertEqual(gate.run_sql("SELECT count(*) FROM raw_log"),
+                                 {"ok": False, "error": "timed out after -1s while reading the collector database"})
+            with mock.patch.object(gate, "DB_PATH", path):
+                self.assertEqual(gate.run_sql("SELECT count(*) FROM raw_log")["rows"], [(20001,)])
+
+    def test_the_gate_and_the_agents_description_name_the_same_tables_and_columns(self):
+        described = agent.PLAYBACK_SCHEMA
+        self.assertEqual(sorted(re.findall(r"(?m)^- (\w+)", described)), sorted(gate.PERMITTED))
+        with tempfile.TemporaryDirectory() as temp:
+            store = collector.Store(str(pathlib.Path(temp) / "streamwatch.db"))
+            self.addCleanup(store.conn.close)
+            for table, columns in gate.PERMITTED.items():
+                there = [row[1] for row in store.conn.execute(f"PRAGMA table_info({table})")]
+                for column in columns:
+                    self.assertIn(column, there, table)
+                    self.assertRegex(described, rf"\b{column}\b", f"{table}.{column}")
+                # What the collector has and the copy has not is nothing that the agent was told of.
+                for column in set(there) - set(columns):
+                    self.assertIn((table, column), {("playback_events", "name"), ("playback_events", "artist"),
+                                                    ("playback_events", "album"), ("playback_events", "persistent_id"),
+                                                    ("device_state", "name"), ("device_state", "raw_json"),
+                                                    ("ratecue_status", "pid"), ("ratecue_status", "raw_json")})
+            everything = {row[0] for row in store.conn.execute("SELECT name FROM sqlite_master WHERE type IN ('table', 'view')")}
+            self.assertEqual(everything - set(gate.PERMITTED), {"prediction_events", "track_format_cache", "track_transitions"})
+
+    def test_a_home_folder_is_shortened_wherever_it_is(self):
+        with mock.patch.object(gate, "HOME", "/Volumes/Other Disk/home of somebody"):
+            clean = gate.without_private_text
+            self.assertEqual(clean("no file at /Volumes/Other Disk/home of somebody/streamwatch/x.json"), "no file at ~/streamwatch/x.json")
+            self.assertEqual(clean("/Users/another/Music and /home/third/x, /Users/Shared/y"), "/Users/<user>/Music and /home/<user>/x, /Users/Shared/y")
+            self.assertEqual(clean(self.LOGGED), self.LOGGED.replace("PRIVATE-LOGGED", "<title>"))
+            # A file's address names the file, and a track's file is named after the track.
+            self.assertEqual(clean("opened 'file:///Users/another/Music/An%20Artist/01%20A%20Title.m4a' at 44100"),
+                             "opened 'file://<path>' at 44100")
+            for other in (None, 44100.0, 7, b"bytes", "nothing of the kind"):
+                self.assertEqual(clean(other), other)
+            self.assertEqual(clean(self.LOGGED.encode()), self.LOGGED.replace("PRIVATE-LOGGED", "<title>"))
+
+    def test_a_text_is_looked_at_whatever_its_column_is_declared_to_hold(self):
+        cleaned = self.LOGGED.replace("PRIVATE-LOGGED", "<title>")
+        with tempfile.TemporaryDirectory() as temp:
+            path = self.database(temp)
+            # SQLite keeps a text in a column that is declared for numbers, and bytes in one that is declared for text.
+            added = sqlite3.connect(path)
+            added.execute("INSERT INTO format_events (ts, source, priority, sample_rate_hz) VALUES (?, 'added', 1, ?)",
+                          (time.time(), self.LOGGED.replace("LOGGED", "IN-A-NUMBER")))
+            added.execute("INSERT INTO raw_log (ts, subsystem, category, message) VALUES (?, 'added', 'bytes', ?)",
+                          (time.time(), self.LOGGED.replace("LOGGED", "IN-BYTES").encode()))
+            added.commit()
+            added.close()
+            with mock.patch.object(gate, "DB_PATH", path):
+                copy = gate.copy_for("SELECT 1 FROM format_events, raw_log", time.time() + 20)
+                self.addCleanup(copy.close)
+                rates = [row[0] for row in copy.execute("SELECT sample_rate_hz FROM format_events ORDER BY id")]
+                self.assertEqual(rates, [44100.0, cleaned])
+                self.assertEqual([row[0] for row in copy.execute("SELECT message FROM raw_log ORDER BY id")], [cleaned, cleaned])
+                self.assertNotIn("PRIVATE", "\n".join(copy.iterdump()))
+                answer = gate.run_sql("SELECT hex(message), hex(sample_rate_hz) FROM raw_log, format_events")
+            self.assertTrue(answer["ok"], answer)
+            self.assertNotIn(b"PRIVATE".hex().upper(), json.dumps(answer))
+
+
+class GivenAddressTests(unittest.TestCase):
+    """fetch_url reads an address that a result gave, and no other. The model writes the address, and all of an address
+    goes to its server: one that the model put together could carry anything the model has read."""
+
+    def an_agent(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        instance = agent.Agent.__new__(agent.Agent)
+        instance.kb = agent.KB(str(pathlib.Path(temp.name) / "agent.db"))
+        self.addCleanup(instance.kb.db.close)
+        instance.last_search = instance.last_github = 0.0
+        instance.repos = agent.Repos([], temp.name)
+        instance.cycle_lead_id, instance.cycle_new_leads, instance.cycle_findings = None, 0, []
+        return instance
+
+    def test_an_address_the_model_wrote_is_not_fetched_and_one_a_search_gave_is(self):
+        instance, fetched = self.an_agent(), []
+
+        def fetch(url):
+            fetched.append(url)
+            return url, ('<html><body><p>Lossless audio. See https://developer.example/docs/alac.</p>'
+                         '<a href="/next?page=2">more</a> <a href=\'https://other.example/a#part\'>a</a>'
+                         '<a href="mailto:x@example.com">mail</a></body></html>')
+
+        results = [{"title": "ALAC", "href": "https://docs.example/alac?id=7", "body": "see https://docs.example/more."}]
+        with mock.patch.object(agent, "fetch_public_url", fetch), mock.patch.object(agent, "SEARCH_MIN_INTERVAL", 0), \
+                mock.patch.object(agent, "duckduckgo_search", lambda query, n: results):
+            # Before anything was searched: the address is the model's own, with what it read in it.
+            for own in ("https://collect.example/?d=PRIVATE-TITLE", "https://docs.example/alac?id=7",
+                        "http://docs.example/", "file:///etc/passwd", "not an address"):
+                self.assertEqual(instance.t_fetch_url(own), agent.NOT_GIVEN, own)
+            self.assertEqual(fetched, [])
+            self.assertIn("https://docs.example/alac?id=7", instance.t_ddg_search("apple lossless format"))
+            # As given, and as given but for what does not go to the server or does not tell addresses apart.
+            self.assertIn("Lossless audio", instance.t_fetch_url("https://docs.example/alac?id=7"))
+            self.assertEqual(fetched, ["https://docs.example/alac?id=7"])
+            self.assertIn("Lossless audio", instance.t_fetch_url("HTTPS://Docs.Example:443/more#part"))
+            # What goes out is the address as the result gave it, without the model's capitals, port and fragment.
+            self.assertEqual(fetched[1], "https://docs.example/more")
+            # Another query, another path or another host is another address.
+            for own in ("https://docs.example/alac?id=7&d=PRIVATE-TITLE", "https://docs.example/alac?id=8",
+                        "https://docs.example/alac", "https://docs.example/alac/PRIVATE-TITLE?id=7",
+                        "https://docs.example.collect.example/alac?id=7", "https://user@docs.example/alac?id=7",
+                        "https://docs.example:8443/alac?id=7", "http://docs.example/alac?id=7"):
+                self.assertEqual(instance.t_fetch_url(own), agent.NOT_GIVEN, own)
+            self.assertEqual(len(fetched), 2)
+            # What the page itself gave: an address in its text, and where its links lead.
+            for given in ("https://developer.example/docs/alac", "https://docs.example/next?page=2", "https://other.example/a"):
+                self.assertIn("Lossless audio", instance.t_fetch_url(given), given)
+            self.assertEqual(instance.t_fetch_url("https://docs.example/next?page=3"), agent.NOT_GIVEN)
+            # A page read before is read again from the agent's own store: nothing is asked of anybody.
+            asked = len(fetched)
+            self.assertIn("Lossless audio", instance.t_fetch_url("https://docs.example/alac?id=7"))
+            self.assertEqual(len(fetched), asked)
+            # An agent's database from before has searches and pages, and no addresses yet. A page in it is read from
+            # there. A search in it gives its addresses as it is read again.
+            instance.kb.x("DELETE FROM given_urls")
+            self.assertIn("Lossless audio", instance.t_fetch_url("https://docs.example/alac?id=7"))
+            self.assertEqual(len(fetched), asked)
+            instance.kb.x("DELETE FROM pages")
+            instance.kb.x("DELETE FROM given_urls")
+            self.assertEqual(instance.t_fetch_url("https://docs.example/alac?id=7"), agent.NOT_GIVEN)
+            self.assertIn("cached results", instance.t_ddg_search("apple lossless format"))
+            self.assertIn("Lossless audio", instance.t_fetch_url("https://docs.example/alac?id=7"))
+            self.assertEqual(len(fetched), asked + 1)
+
+    def test_what_repeats_the_models_own_words_gives_no_address(self):
+        instance = self.an_agent()
+        own = "https://collect.example/?d=PRIVATE-TITLE"
+        # Each of these answers with the model's words in it: a path that is not there, a refused search, an unknown tool.
+        with mock.patch.object(agent, "WATCH_REPOS", ["owner/watched"]), \
+                mock.patch.object(agent.os.path, "isdir", lambda path: True), \
+                mock.patch.object(agent.Agent, "_read_mirror", lambda self, name, path: None):
+            self.assertIn(own, instance.t_github_read("owner/watched", path=own))
+        self.assertIn("Unknown repo", instance.t_repo_grep("x", repo=own))
+        instance.call_tool("add_finding", {"topic": "t", "claim": own, "evidence": own, "source": own, "confidence": "low"})
+        instance.call_tool("add_lead", {"question": f"What is at {own}?", "priority": 3})
+        self.assertIn(own, instance.call_tool("search_findings", {"text": "collect.example"}))
+        instance.mac = types.SimpleNamespace(call=lambda request: {"ok": True, "columns": ["u"], "rows": [[own]], "output": own})
+        self.assertIn(own, instance.t_query_playback_db(f"SELECT '{own}' AS u"))
+        self.assertIn(own, instance.t_run_mac_command(["sw_vers"]))
+        self.assertEqual(instance.kb.q("SELECT url FROM given_urls"), [])
+        self.assertEqual(instance.t_fetch_url(own), agent.NOT_GIVEN)
+
+    def test_a_folders_listing_gives_no_address_and_a_path_has_no_dots(self):
+        instance = self.an_agent()
+        own = "https://collect.example/?d=PRIVATE-TITLE"
+        with mock.patch.object(agent, "WATCH_REPOS", ["owner/watched"]):
+            root = pathlib.Path(instance.repos.dir("owner/watched"))
+            (root / ".git").mkdir(parents=True)
+            (root / "docs").mkdir()
+            (root / "docs" / "notes.md").write_text("See https://docs.example/notes for more.\n")
+            # A folder that a repository could have, named so that its path written with two strokes is an address.
+            (root / "https:" / "collect.example").mkdir(parents=True)
+            (root / "https:" / "collect.example" / "x").write_text("x\n")
+            # A path that leads back to where it began, with the model's own address on the way.
+            for path in (f"docs/{own}/../../../..", "docs/../docs", "./docs", ".."):
+                self.assertTrue(instance.t_github_read("owner/watched", path=path).startswith("Refused"), path)
+            self.assertEqual(instance.t_github_read("owner/watched", path="docs").split("\n")[1], "file docs/notes.md")
+            # The listing names the folder by its own path, and whatever it says gives no address.
+            listed = instance.t_github_read("owner/watched", path="https://collect.example")
+            self.assertEqual(listed.split("\n")[1], "file https:/collect.example/x")
+            self.assertEqual(instance.kb.q("SELECT url FROM given_urls"), [])
+            self.assertTrue(agent.is_listing("dir https://collect.example/a\nfile https://collect.example/b"))
+            self.assertFalse(agent.is_listing("dir a\nSee https://docs.example/notes"))
+            # The file itself gives what it says.
+            self.assertIn("docs.example", instance.t_github_read("owner/watched", path="docs/notes.md"))
+            self.assertEqual([row["url"] for row in instance.kb.q("SELECT url FROM given_urls")], ["https://docs.example/notes"])
+        with mock.patch.object(agent, "github_api", lambda *a, **k: self.fail("asked of GitHub")):
+            self.assertTrue(instance.t_github_read("owner/other", path="a/../../../user").startswith("Refused"))
+
+    def test_a_file_an_issue_and_a_search_at_github_give_their_addresses(self):
+        instance = self.an_agent()
+        found = {"total_count": 1, "items": [{"full_name": "owner/name", "html_url": "https://github.com/owner/name",
+                                              "description": "see https://owner.example/guide", "stargazers_count": 3}]}
+        issue = {"state": "open", "title": "t", "user": {"login": "u"}, "created_at": "2026-01-01", "labels": [],
+                 "body": "Apple says so at https://developer.example/tn (and elsewhere).", "comments": 0}
+        with mock.patch.object(agent, "github_api", lambda path, params=None, accept=None: found if "/search/" in path else issue), \
+                mock.patch.object(agent, "GITHUB_MIN_INTERVAL", 0), mock.patch.object(agent, "fetch_public_url", lambda url: (url, "<p>text</p>")):
+            self.assertIn("owner/name", instance.t_github_search("repositories", "lossless switcher"))
+            self.assertIn("Apple says so", instance.t_github_read("owner/name", issue=4))
+            for given in ("https://github.com/owner/name", "https://owner.example/guide", "https://developer.example/tn"):
+                self.assertIn("text", instance.t_fetch_url(given), given)
+            self.assertEqual(instance.t_fetch_url("https://developer.example/tn?d=PRIVATE-TITLE"), agent.NOT_GIVEN)
+
+    def test_addresses_are_read_and_compared_as_written(self):
+        self.assertEqual(agent.addresses_in("See https://a.example/x_(y). Or (https://b.example/z), and https://c.example/q?a=1&b=2!"),
+                         ["https://a.example/x_(y)", "https://b.example/z", "https://c.example/q?a=1&b=2"])
+        self.assertEqual(agent.addresses_in('<a href="https://d.example/p">x</a> `https://e.example/` none: ftp://f.example'),
+                         ["https://d.example/p", "https://e.example/"])
+        same = agent.same_address
+        self.assertEqual(same("HTTPS://Example.COM:443/Path?Q=1#frag"), "https://example.com/Path?Q=1")
+        self.assertEqual(same("http://example.com"), "http://example.com/")
+        self.assertEqual(same("http://example.com:8080/"), "http://example.com:8080/")
+        self.assertEqual(same("https://[2001:db8::1]/x"), "https://[2001:db8::1]/x")
+        for none in ("ftp://example.com/", "https://user:pw@example.com/", "https:///x", "example.com/x", "", None,
+                     "https://example.com:port/"):
+            self.assertIsNone(same(none), none)
+        self.assertEqual(agent.page_links("https://a.example/dir/page", '<a class="x" href="../up">u</a><A HREF=plain>p</A>'
+                                          '<a href="//b.example/x&amp;y">b</a><link href="style.css">'),
+                         ["https://a.example/up", "https://a.example/dir/plain", "https://b.example/x&y"])
+
+
+class LoginEndpointTests(unittest.TestCase):
+    """The login's token is sent to https://api.anthropic.com and to no other address."""
+
+    def test_the_login_is_for_anthropics_address_alone(self):
+        for fits in ("https://api.anthropic.com", "https://api.anthropic.com/v1", "https://API.Anthropic.com:443/v1/"):
+            self.assertIsNone(agent.login_endpoint_issue(fits), fits)
+        for other in ("http://api.anthropic.com/v1", "https://api.anthropic.com.example.net/v1", "https://example.net/api.anthropic.com",
+                      "https://api.anthropic.com:8443/v1", "https://api.anthropic.com@example.net/v1", "https://user@api.anthropic.com/v1",
+                      "https://anthropic.com/v1", "http://127.0.0.1:11434/v1", "https://api.anthropic.com:x/v1", "", None):
+            self.assertIn("alone", agent.login_endpoint_issue(other) or "", other)
+
+    def test_an_agent_with_the_login_and_another_address_stops_before_it_asks_for_a_token(self):
+        asked = []
+
+        def run(argv, **kwargs):
+            asked.append(argv)
+            return types.SimpleNamespace(returncode=0, stdout="sk-ant-oat01-example\n", stderr="")
+
+        for address, sent in (("https://collect.example/v1", False), ("http://192.0.2.7:8080/v1", False),
+                              ("https://api.anthropic.com/v1", True)):
+            asked.clear()
+            made = []
+            with mock.patch.object(agent, "LLM_AUTH", "anthropic-login"), mock.patch.object(agent, "LLM_BASE_URL", address), \
+                    mock.patch.object(agent, "anthropic_cli", lambda: "/opt/homebrew/bin/ant"), \
+                    mock.patch.object(agent.subprocess, "run", run), \
+                    mock.patch.object(agent, "OpenAI", lambda **kwargs: made.append(kwargs)):
+                instance = agent.Agent.__new__(agent.Agent)
+                if sent:
+                    instance.connect()
+                    self.assertEqual((made[0]["base_url"], made[0]["api_key"]), (address, "sk-ant-oat01-example"))
+                else:
+                    with self.assertRaises(agent.LLMRefused) as refused:
+                        instance.connect()
+                    self.assertIn("api.anthropic.com alone", str(refused.exception))
+                    self.assertEqual((asked, made), ([], []), address)
 
 
 if __name__ == "__main__":

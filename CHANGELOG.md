@@ -4,6 +4,25 @@ Notable changes to StreamWatch. The format follows [Keep a Changelog](https://ke
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-29
+
+What the agent's model can reach is narrower, in three places. On the Mac, run `mac/install.sh` again: the gate that answers the agent is a file in `~/streamwatch`, and it is the installer that puts the new one there. Then restart the agent.
+
+The 121 tests pass, with Python 3.9. One Mac with macOS 27.3.1 has asked the new gate its usual questions of its own database on Dec 29, 2026. **It has not been in use with an agent yet.**
+
+### Security
+
+- **The agent's SQL questions are asked of a copy.** The gate asked them of the collector's database, and held private things back by rules on what a question read. Some forms of question got around those rules, so update. The gate now makes a copy in memory for each question, with the tables and columns that it lists as permitted and nothing else, and asks the question of that. A track's title, artist, album and persistent ID, a snapshot's raw JSON, a device's name and the predictor's three tables are not in the copy. Its texts have the title in Music's log record replaced, as before, and now at the making of the copy, so that no part of a record comes out. A file's address is left out of them, and the path of a home folder, which has an account's name in it, is shortened. The views are plain tables in the copy, and `sqlite_master` lists what there is. A pragma, another virtual table, a write and another database are refused.
+- **`fetch_url` takes an address only as a result gave it:** a search result, a page or a file read before, with the same path and the same query. The model writes the address, and all of an address goes to its server. One that the model put together is refused, and the request is made to the address as the result gave it. What repeats the model's own words gives no address: an error, a row of the database, a command's output, a folder's listing. An agent's database from before has no addresses yet: a search in it gives them again as it is read, and a page in it is read from there.
+- **The Anthropic login signs for `https://api.anthropic.com` alone.** With `LLM_AUTH=anthropic-login` and any other `LLM_BASE_URL` the agent stops as it starts, before it asks the Anthropic CLI for a token. RateCue has saved the login for that address alone all along; the agent now holds to it by itself.
+
+### Changed
+
+- **What a question costs.** **Seen** on that Mac, with Python 3.9.6, SQLite 3.54.0 and a database of 82 MB: the agent's own page of 50 plays took 0.3 s where it took 0.6 s, a count of the log's lines 0.1 s where it took 0.02 s, a question that names every table 1.0 s where it took 0.6 s, and the gate's process used 116 MB at the most where it used 56 MB. The time and the memory grow with the tables that a question names.
+- **Where the database cannot be read, the gate says that,** and not SQLite's own words, which name the file's place.
+- **A page is fetched once.** Without the `trafilatura` package the agent fetched each page twice.
+- **`github_read` refuses a path with `.` or `..` in it,** and lists a mirror's folder by the folder's own path.
+
 ## [0.6.0] - 2026-12-28
 
 What StreamWatch says of a play is now of that play alone. A record of the track before it, or of the one after it, no longer gives a play its bit depth, its device, its level or RateCue's word. On the Mac, run `mac/install.sh` again: the collector adds what the database lacks when it starts. An agent needs the new `agent.py`, to read what it missed after a longer time away and to know of the new columns.
@@ -141,6 +160,7 @@ Works with RateCue 0.2.0 and earlier.
 
 First public release: the collector, the read-only SSH gate, the research agent, the three-way comparison, and best-effort sequence prediction metrics.
 
+[0.6.1]: https://github.com/troylefevre65/StreamWatch/releases/tag/v0.6.1
 [0.6.0]: https://github.com/troylefevre65/StreamWatch/releases/tag/v0.6.0
 [0.5.0]: https://github.com/troylefevre65/StreamWatch/releases/tag/v0.5.0
 [0.4.0]: https://github.com/troylefevre65/StreamWatch/releases/tag/v0.4.0
