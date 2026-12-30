@@ -1564,6 +1564,7 @@ class SensorProgramTests(unittest.TestCase):
             Thread.sleep(forTimeInterval: 0.5)
         """)
         subprocess.run(["swiftc", str(ROOT / "mac/sensors/SensorRule.swift"), str(ROOT / "mac/sensors/SensorWatch.swift"),
+                        str(ROOT / "mac/sensors/PhoneCamera.swift"),
                         str(program), "-o", str(self.home / "program")], check=True)
         subprocess.run([str(self.home / "program"), str(self.dest / "streamwatch.db")], check=True)
         rows = store.conn.execute("SELECT * FROM dac_checks ORDER BY id").fetchall()

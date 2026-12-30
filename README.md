@@ -150,7 +150,7 @@ It cannot get a shell, write files, inspect arbitrary preference domains, change
 
 ### Optional: watch the DAC itself
 
-Core Audio's sample rate is what the Mac has set. Many DACs show with a light of their own which rate they have locked to, and click a relay when it changes. With a camera pointed at those lights, and a microphone near the relay if you like, StreamWatch checks each change of the DAC's rate against what the DAC did. This came from RateCue, and has not been tried on a real DAC yet.
+Core Audio's sample rate is what the Mac has set. Many DACs show with a light of their own which rate they have locked to, and click a relay when it changes. With a camera pointed at those lights, and a microphone near the relay if you like, StreamWatch checks each change of the DAC's rate against what the DAC did. The camera can be an Android phone on a USB cable. This came from RateCue. One real DAC has been watched so far, for 14 changes of rate.
 
 It needs a profile of your DAC: where in the camera's picture each light is, and what a click of the relay sounds like. [The DAC sensors](DEVELOPER-ENGINEER.md#the-dac-sensors) describes it.
 
@@ -216,7 +216,7 @@ To enable code search, create a [fine-grained token](https://github.com/settings
 - **DuckDuckGo rate-limits automated queries.** The block is IP-wide. The agent treats it as a cooldown and works on Mac-side and repository evidence in the meantime. If it stays blocked for long periods, set `SEARCH_FALLBACK=ddgs`.
 - **The output device is looked at every 10 seconds,** so a short change of its rate can be missed. A play has the last state that was seen up to 15 seconds after its start, if it was seen three seconds after the start or later: what switches the device for a track does it as the track begins. A play that ends before anybody looked has none.
 - **The SSH gate intentionally omits track and device identities.** The local collector database retains raw Music metadata for an operator, but the default agent-facing view uses `playback_id` and transport only.
-- **The DAC sensors are untried.** Their rule and their reading of a picture and a sound are tested with made-up input. No camera, microphone or DAC has been used with them, and nobody has made a DAC's profile yet.
+- **The DAC sensors are barely tried.** One DAC was watched through a phone for 14 minutes on Dec 30, 2026, and its lights confirmed each of 14 changes of rate. The microphone, a camera that macOS lists, and days of use have not been tried.
 - **Fetched pages are untrusted evidence, not agent instructions.** Redirects are rechecked and private/loopback targets are refused.
 - **Model findings and confidence labels are hypotheses.** The LLM decides which tool calls to make and which confidence word to store, so repeated queries, weak attribution and unsupported high-confidence wording can occur. The deterministic observations, scorecard and cited source evidence remain the review basis; proposals require human verification.
 

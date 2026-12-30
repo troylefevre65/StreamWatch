@@ -45,6 +45,81 @@ func testClassifierNeedsLockAndDistinctRate() throws {
     expect(camera.classify(lockBrightness: 0.9, levels: [0.1, 0.8])?.confidence == 0.96, "the confidence is the profile's")
 }
 
+/// A DAC like the Schiit Yggdrasil: one light for 44.1 or 48, one for the multiple, and none that says it has locked.
+let pairsText = """
+    {"deviceUID":"dac",
+     "camera":{"phone":{"adb":"/opt/adb","port":8080,"path":"/stream"},
+      "minimumBrightness":0.5,"minimumMargin":0.2,"indicators":[
+       {"rate":44100,"confidence":0.98,"regions":[{"x":0.1,"y":0,"width":0.1,"height":0.1},{"x":0.3,"y":0,"width":0.1,"height":0.1}]},
+       {"rate":48000,"confidence":0.98,"regions":[{"x":0.2,"y":0,"width":0.1,"height":0.1},{"x":0.3,"y":0,"width":0.1,"height":0.1}]},
+       {"rate":176400,"confidence":0.98,"regions":[{"x":0.1,"y":0,"width":0.1,"height":0.1},{"x":0.4,"y":0,"width":0.1,"height":0.1}]},
+       {"rate":192000,"confidence":0.98,"regions":[{"x":0.2,"y":0,"width":0.1,"height":0.1},{"x":0.4,"y":0,"width":0.1,"height":0.1}]}]}}
+    """
+
+func testARateCanBeShownByLightsTogether() throws {
+    let camera = try profile(pairsText).camera!
+    func rate(_ lit: [Int]) -> Int? {
+        Picture(lit: lit).read { frame in camera.classify(lockBrightness: nil, levels: camera.indicators.map(frame.level))?.rate }
+    }
+    let base44 = 1, base48 = 2, times1 = 3, times4 = 4
+    expect(rate([base44, times1]) == 44_100 && rate([base48, times1]) == 48_000, "the base's light decides")
+    expect(rate([base44, times4]) == 176_400 && rate([base48, times4]) == 192_000, "with the multiple's")
+    expect(rate([]) == nil, "all dark, as while the DAC locks, is no rate")
+    expect(rate([base48]) == nil && rate([times4]) == nil, "one light of two is no rate")
+    expect(rate([base44, base48, times1]) == nil, "a light too many is no rate")
+}
+
+func testAProfileCanNameAPhone() throws {
+    expect(try profile(pairsText).problem == nil, "a phone, lights together and no lock light are a whole profile")
+    func problem(_ old: String, _ new: String) throws -> String? {
+        expect(pairsText.contains(old), "the profile has \(old)")
+        return try profile(pairsText.replacingOccurrences(of: old, with: new)).problem
+    }
+    expect(try problem("\"phone\":", "\"deviceID\":\"camera\",\"phone\":") != nil, "a camera or a phone, not both")
+    expect(try problem("\"phone\":", "\"other\":") != nil, "one of the two")
+    expect(try problem("/opt/adb", "adb") != nil, "adb is named with its whole path")
+    expect(try problem("8080", "0") != nil && problem("8080", "70000") != nil, "a port is a port")
+    expect(try problem("/stream", "stream") != nil && problem("/stream", "/a b") != nil && problem("/stream", "/a\\r\\nb") != nil,
+           "a path is one, and carries no second line into the request")
+    expect(try problem("\"regions\":[{\"x\":0.1,\"y\":0,\"width\":0.1,\"height\":0.1},{\"x\":0.3,\"y\":0,\"width\":0.1,\"height\":0.1}]", "\"regions\":[]") != nil,
+           "a rate has a light")
+}
+
+func testPicturesAreTakenOutOfTheStream() throws {
+    let head = "HTTP/1.1 200 OK \r\nContent-Type: multipart/x-mixed-replace; boundary=b\r\n"
+    // The second picture holds what looks like a head's end.
+    let pictures = [Data([0xFF, 0xD8, 1, 2, 0xFF, 0xD9]), Data([0xFF, 13, 10, 13, 10, 0xD9]), Data(repeating: 7, count: 40)]
+    var parts = Data()
+    for picture in pictures {
+        parts += Data("--b\r\nContent-Type: image/jpeg\r\nContent-Length: \(picture.count)\r\n\r\n".utf8) + picture + Data("\r\n\r\n".utf8)
+    }
+    let plain = Data((head + "\r\n").utf8) + parts
+    var chunked = Data((head + "Transfer-Encoding: chunked\r\n\r\n").utf8)
+    for start in stride(from: 0, to: parts.count, by: 23) {
+        let part = parts[start..<min(start + 23, parts.count)]
+        chunked += Data("\(String(part.count, radix: 16))\r\n".utf8) + part + Data("\r\n".utf8)
+    }
+    for (name, whole) in [("plain", plain), ("chunked", chunked)] {
+        for step in [1, 2, 7, 64, whole.count] {
+            var stream = PictureStream()
+            var found: [Data] = []
+            for start in stride(from: 0, to: whole.count, by: step) {
+                found += try stream.add(Data(whole[start..<min(start + step, whole.count)]))
+            }
+            expect(found == pictures, "\(name), \(step) bytes at a time: \(found.count) pictures")
+        }
+    }
+    func refused(_ text: String) -> Bool {
+        var stream = PictureStream()
+        do { _ = try stream.add(Data(text.utf8)); return false } catch { return true }
+    }
+    expect(refused("HTTP/1.1 401 No\r\nContent-Type: text/html\r\n\r\n"), "an answer that asks for a password is no stream")
+    expect(refused("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n"), "nor is a page")
+    expect(refused(head + "\r\n--b\r\nContent-Type: image/jpeg\r\n\r\n"), "a picture has a length")
+    expect(refused(head + "\r\n--b\r\nContent-Length: 99999999999\r\n\r\n"), "and not any length")
+    expect(refused(head + "\r\n" + String(repeating: "x", count: PictureStream.largestHead + 1)), "a head has an end")
+}
+
 /// A dark picture of 200 by 100 points, with unused bytes at the end of each row, and the lights lit that are asked for.
 struct Picture {
     static let width = 200, height = 100, bytesPerRow = 1024
@@ -70,8 +145,8 @@ let lock = 0, light44 = 1, light96 = 2
 func testBrightnessIsReadFromTheRegion() throws {
     let camera = try profile().camera!
     let picture = Picture(lit: [lock, light96])
-    expect(abs(picture.read { $0.brightness(camera.lock) } - 230.0 / 255) < 0.001, "a lit light has its color's strength")
-    expect(picture.read { $0.brightness(camera.indicators[0].region) } == 0, "a dark light has none")
+    expect(abs(picture.read { $0.brightness(camera.lock!) } - 230.0 / 255) < 0.001, "a lit light has its color's strength")
+    expect(picture.read { $0.brightness(camera.indicators[0].lights[0]) } == 0, "a dark light has none")
 }
 
 func testARateIsReportedOnceItHasBeenShown() throws {
@@ -120,7 +195,7 @@ func testTheRule() {
     expect(result([light(10.3)], [9.4, 10.6]).outcome == .rateConfirmed, "a click far from the change is not its own")
     expect(result([], [10.1]).outcome == .incomplete, "a click alone says nothing of the rate")
     expect(result([light(10.3, 96_000, 0.95)]).outcome == .incomplete, "the confidence has to be above 0.95")
-    expect(result([light(9.9), light(12.1)]).outcome == .incomplete, "readings before the change and after the window do not count")
+    expect(result([light(9.9), light(13.1)]).outcome == .incomplete, "readings before the change and after the window do not count")
     expect(result([light(10.3), light(10.4, 48_000)]).outcome == .failed, "the lights ended on another rate")
 
     let slow = result([light(10.1, 44_100), light(10.2, 44_100), light(10.6), light(10.7)], [10.4])
@@ -130,7 +205,7 @@ func testTheRule() {
 
     expect(result([light(10.1, 44_100)], next: 10.5).outcome == .superseded, "a new change ends a check that has not been answered")
     expect(result([light(10.3)], next: 10.5).outcome == .rateConfirmed, "and leaves one that has")
-    expect(result([], next: 12.3).outcome == .incomplete, "a change after the window changes nothing")
+    expect(result([], next: 13.3).outcome == .incomplete, "a change after the window changes nothing")
 }
 
 func testOneCheckIsOpenAtATime() {
@@ -141,21 +216,24 @@ func testOneCheckIsOpenAtATime() {
     checks.add(click: 20.1)
     expect(checks.rateChanged(from: 44_100, to: 96_000, at: 20, watching: true) == nil, "the first check cuts none short")
     checks.add(light: LightReading(at: 20.4, rate: 96_000, confidence: 0.98))
-    expect(checks.finished(at: 22.1) == nil, "a reading can still be on its way as the window ends")
-    let first = checks.finished(at: 23)
+    expect(checks.finished(at: 23.1) == nil, "a reading can still be on its way as the window ends")
+    let first = checks.finished(at: 24)
     expect(first?.outcome == .transitionVerified && first?.check.previousRate == 44_100, "then the check has its result")
-    expect(checks.finished(at: 24) == nil, "once")
+    expect(checks.finished(at: 25) == nil, "once")
 
     _ = checks.rateChanged(from: 96_000, to: 48_000, at: 30, watching: true)
     let cut = checks.rateChanged(from: 48_000, to: 44_100, at: 30.3, watching: true)
     expect(cut?.outcome == .superseded && cut?.check.rate == 48_000, "a second change ends the first check")
-    expect(checks.finished(at: 33)?.outcome == .incomplete, "and opens its own")
+    expect(checks.finished(at: 34)?.outcome == .incomplete, "and opens its own")
 }
 
 @main struct SensorRuleTests {
     static func main() throws {
         try testProfile()
         try testClassifierNeedsLockAndDistinctRate()
+        try testARateCanBeShownByLightsTogether()
+        try testAProfileCanNameAPhone()
+        try testPicturesAreTakenOutOfTheStream()
         try testBrightnessIsReadFromTheRegion()
         try testARateIsReportedOnceItHasBeenShown()
         try testAClickStandsOutFromItsBuffer()
