@@ -26,7 +26,7 @@ StreamWatch is three programs, and an optional fourth. The collector, the gate a
 | --- | --- | --- | --- |
 | [`mac/collector.py`](mac/collector.py) | The Mac | The LaunchAgent `com.streamwatch.collector` | Observes Music's log, playback, the output device and RateCue's snapshot, and writes `~/streamwatch/streamwatch.db`. Standard library only. It needs no model. |
 | [`mac/readonly_gate.py`](mac/readonly_gate.py) | The Mac | `sshd`, as the forced command of the agent's key | Answers one request per connection: a read-only SQL query on a copy of what the agent may read, or one diagnostic from an allowlist. |
-| [`mac/sensors`](mac/sensors), optional | The Mac | The LaunchAgent `com.streamwatch.sensors` | Reads a DAC's lights with a camera and its relay with a microphone, and adds rows to the collector's database. See [the DAC sensors](#the-dac-sensors). |
+| [`mac/sensors`](mac/sensors), optional | The Mac | The LaunchAgent `com.streamwatch.sensors` | Reads a DAC's lights with a camera, which can be a phone on a USB cable, and its relay with a microphone, and adds rows to the collector's database. See [the DAC sensors](#the-dac-sensors). |
 | [`llm-box/agent.py`](llm-box/agent.py) | The model host | The systemd unit `streamwatch-agent` | Runs the research loop against a model, and keeps its own `agent.db`, `report.md` and `proposals/`. |
 
 In the temporary single-Mac arrangement the agent runs on the Mac as the LaunchAgent `com.streamwatch.agent` and still reaches the collector's data through the gate, over SSH to the same machine. See [OPERATIONS.md](OPERATIONS.md#temporary-agent-on-the-mac).
@@ -181,7 +181,7 @@ evidence, never permission to change audio hardware.
 
 Core Audio's nominal rate is what the Mac has set. Many DACs show with a light of their own which rate they have locked to, and click a relay when it changes. [`mac/sensors`](mac/sensors) reads both, with a camera pointed at the lights and a microphone near the relay, and holds each change of rate against them. A row says what rate the DAC locked to. It says nothing of the source's format, the bit depth or the samples.
 
-**What has been tried.** The rule, the reading of a picture and of a sound, the installer and the writing of a row are tested with made-up input. The program has found a real output device, read its rate and attached to it. No change of rate, camera, microphone or DAC has gone through it, macOS has not been asked for either permission, and its use of the processor has not been measured. Nobody has made a DAC's profile yet.
+**What has been tried.** The rule, the reading of a picture and of a sound, the installer and the writing of a row are tested with made-up input. **One real DAC has been watched,** on Dec 30, 2026, with macOS 27.3.1: a Schiit Yggdrasil behind a Schiit Eitr 2, through an old Android phone on a USB cable. In 14 minutes its rate changed 14 times while the phone's pictures came, between 44.1, 48, 96 and 192 kHz, and each time the lights came to the rate Core Audio had, 1.0 to 1.7 seconds after the change. The program was run by hand, with a limit of two seconds, which is three now. It used about 5% of one processor core. **Not tried:** 88.2 and 176.4 kHz, a camera that macOS lists, the microphone, macOS's two permissions, and the LaunchAgent over days.
 
 **Why it is a program of its own.** macOS grants the camera and the microphone to a program that says why it wants them. The Python that runs the collector says nothing of the kind. [`mac/install-sensors.sh`](mac/install-sensors.sh) builds `StreamWatchSensors.app` on the Mac with `swiftc`, which comes with the same Apple tools as `/usr/bin/python3`, signs it ad hoc, and runs it as the LaunchAgent `com.streamwatch.sensors`. It needs macOS 15 or later, as RateCue does.
 
@@ -189,15 +189,15 @@ Core Audio's nominal rate is what the Mac has set. Many DACs show with a light o
 
 | `outcome` | What was seen |
 | --- | --- |
-| `dac_rate_confirmed` | Within two seconds of the change the lights came to the new rate. |
+| `dac_rate_confirmed` | Within three seconds of the change the lights came to the new rate. |
 | `transition_verified` | The same, and the relay clicked with the change. |
 | `failed` | The lights ended on another rate, given in `light_rate_hz`. |
 | `incomplete` | The lights gave no reading that counts. |
 | `superseded` | The rate changed again before the lights had shown this one. |
 
-`light_delay_s` is how long after the change the lights first showed the rate they ended on, and `click_offset_s` where the click lay, negative when it came first.
+`light_delay_s` is how long after the change the lights first showed the rate they ended on, a phone's way of about a picture or two included, and `click_offset_s` where the click lay, negative when it came first.
 
-- **A light counts** when the lock light and one rate's light reach `minimumBrightness`, that light is brighter than every other by `minimumMargin`, and this has held for 0.16 seconds over pictures no more than 0.25 seconds apart. The light's `confidence` in the profile has to be above 0.95.
+- **A light counts** when the lock light, if the profile has one, and one rate's lights reach `minimumBrightness`, that rate is brighter than every other by `minimumMargin`, and this has held for 0.16 seconds over pictures no more than 0.25 seconds apart. The light's `confidence` in the profile has to be above 0.95.
 - **A click** is a stretch of sound whose peak reaches `minimumPeak` and is `minimumCrestFactor` times its mean level (RMS) or more. It belongs to a change when it lies within `maximumLatency` seconds of it, on either side.
 
 **The rule is not quite RateCue's.** RateCue began a check when it had read back a rate it had written itself, asked for a track change as well, and counted a click from the start of its write. StreamWatch sees every change of rate but no write, so it begins at the moment Core Audio reports the change and takes a click from either side of it. RateCue also failed a check on any one reading of another rate. A DAC can go on showing the old rate until it has locked again, so here the rate the lights end on decides.
@@ -226,7 +226,21 @@ Core Audio's nominal rate is what the Mac has set. Many DACs show with a light o
 }
 ```
 
-The numbers here only show the form. `mac/install-sensors.sh devices` lists the identifiers. `deviceUID` is the output device as Core Audio knows it: where a converter sits between the Mac and the DAC, that is the converter, and the lights and the relay are still the DAC's. A region is given in fractions of the camera's picture, which is 640 by 480 where the camera allows it, from the top left. Two to sixteen lights can be named, each with its own rate, so a DAC that shows a rate by two lights together cannot be described. `confidence` is the share of trials, kept apart from the ones used to find the numbers, in which that light was read right. The camera or the microphone can be left out. Without the camera no rate is confirmed, because a click says that something changed and not what. There is no tool yet that finds these numbers.
+The numbers here only show the form. `mac/install-sensors.sh devices` lists the identifiers. `deviceUID` is the output device as Core Audio knows it: where a converter sits between the Mac and the DAC, that is the converter, and the lights and the relay are still the DAC's. A region is given in fractions of the camera's picture, which is 640 by 480 where the camera allows it, from the top left. Two to sixteen rates can be named. `confidence` is the share of trials, kept apart from the ones used to find the numbers, in which that light was read right. The camera or the microphone can be left out. Without the camera no rate is confirmed, because a click says that something changed and not what. There is no tool yet that finds these numbers.
+
+**A DAC that shows a rate by several lights together** has `regions`, a list of up to four, in place of `region`. The Yggdrasil has one light for 44.1 or 48 and one for the multiple, so 192 kHz is the lights "48" and "x4". The level of a rate is that of its darkest light. `lock` can be left out for a DAC without such a light. Make a region as large as a lit light looks. In a small one a dark light beside a lit one was nearly as bright, by the glow; over the whole light it was 0.6 to 0.9.
+
+**A phone as the camera** has `phone` in place of `deviceID`:
+
+```json
+"phone": {"adb": "/path/to/platform-tools/adb", "port": 8080, "path": "/stream"}
+```
+
+- The phone needs USB debugging, and an app that serves its pictures as MJPEG, with a length for each picture. `port` and `path` are the app's. Only one phone can be on USB.
+- The pictures come over the cable, by `adb forward`, to a port that only this Mac reaches. The app may still serve them to the home network, and its sound with them: that is the app's to set.
+- `streamwatch-sensors look <profile>`, from a build by hand (`swiftc mac/sensors/*.swift -o streamwatch-sensors`), prints for ten seconds how bright each light is and which rate is read. It records nothing.
+- When no picture comes for five seconds the sensors say so, and try again after a minute.
+- **Seen** with LensCast 0.2.3 on Android 6: 10.9 pictures a second of 960 by 720, the longest gap 0.14 seconds. That app ends by itself every 15 minutes there, because it calls something that Android has only since version 8. The phone also used a little more power than the Mac's USB port gave it.
 
 ## The SSH gate
 

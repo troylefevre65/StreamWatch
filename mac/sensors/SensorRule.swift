@@ -17,29 +17,56 @@ struct SensorProfile: Decodable {
         }
     }
 
+    /// A phone on a USB cable whose camera app serves its pictures.
+    struct Phone: Decodable {
+        /// Where Android's adb is on this Mac.
+        let adb: String
+        /// The port and the path of the app's stream, on the phone.
+        let port: Int
+        let path: String
+
+        var isValid: Bool {
+            adb.hasPrefix("/") && (1...65_535).contains(port) && path.hasPrefix("/")
+                && path.utf8.allSatisfy { $0 > 0x20 && $0 < 0x7F }
+        }
+    }
+
     struct Camera: Decodable {
         struct Indicator: Decodable {
             let rate: Int
-            let region: Region
+            /// The rate's own light, or `regions` for a DAC that shows a rate by several lights together.
+            let region: Region?
+            let regions: [Region]?
             let confidence: Double
+
+            var lights: [Region] { regions ?? region.map { [$0] } ?? [] }
+
+            var isValid: Bool {
+                rate > 0 && (region == nil) != (regions == nil) && (1...4).contains(lights.count)
+                    && lights.allSatisfy(\.isValid) && (0...1).contains(confidence)
+            }
         }
 
-        let deviceID: String
-        let lock: Region
+        /// A camera macOS knows, or a phone: one of the two.
+        let deviceID: String?
+        let phone: Phone?
+        /// The light that says the DAC has locked, if it has one of its own.
+        let lock: Region?
         let indicators: [Indicator]
         let minimumBrightness: Double
         let minimumMargin: Double
 
         var isValid: Bool {
-            !deviceID.isEmpty && lock.isValid && indicators.count >= 2 && indicators.count <= 16
-                && Set(indicators.map(\.rate)).count == indicators.count
-                && indicators.allSatisfy { $0.rate > 0 && $0.region.isValid && (0...1).contains($0.confidence) }
+            (deviceID == nil) != (phone == nil) && deviceID?.isEmpty != true && phone?.isValid != false
+                && lock?.isValid != false && indicators.count >= 2 && indicators.count <= 16
+                && Set(indicators.map(\.rate)).count == indicators.count && indicators.allSatisfy(\.isValid)
                 && (0...1).contains(minimumBrightness) && minimumMargin > 0 && minimumMargin <= 1
         }
 
-        /// The rate the lights show: the lock light is lit, one rate's light is lit, and no other comes near it.
-        func classify(lockBrightness: Double, levels: [Double]) -> Indicator? {
-            guard lockBrightness >= minimumBrightness, levels.count == indicators.count else { return nil }
+        /// The rate the lights show: the lock light is lit, where there is one, one rate's lights are lit, and no other
+        /// rate's come near them. The level of a rate is that of its darkest light.
+        func classify(lockBrightness: Double?, levels: [Double]) -> Indicator? {
+            guard lockBrightness ?? 1 >= minimumBrightness, levels.count == indicators.count else { return nil }
             let best = levels.indices.sorted { levels[$0] > levels[$1] }
             guard best.count >= 2, levels[best[0]] >= minimumBrightness,
                   levels[best[0]] - levels[best[1]] >= minimumMargin else { return nil }
@@ -118,6 +145,96 @@ struct Frame {
         }
         return count == 0 ? 0 : Double(sum) / (255 * Double(count))
     }
+
+    /// How bright the darkest of a rate's lights is.
+    func level(_ indicator: SensorProfile.Camera.Indicator) -> Double {
+        indicator.lights.map(brightness).min() ?? 0
+    }
+}
+
+/// Takes the pictures out of an MJPEG stream as it arrives: the answer's head, then for each picture a head with its
+/// length, and the picture.
+struct PictureStream {
+    static let largestHead = 8_192
+    static let largestPicture = 8_000_000
+
+    private var bytes = Data()
+    private var answered = false
+    private var length: Int?
+    /// The answer in chunks, as some apps send it whatever they are asked: nil when it is not.
+    private var chunks: Chunks?
+
+    mutating func add(_ new: Data) throws -> [Data] {
+        if let open = try chunks?.add(new) { bytes.append(open) } else { bytes.append(new) }
+        var pictures: [Data] = []
+        while true {
+            if let length {
+                guard bytes.count >= length else { return pictures }
+                pictures.append(Data(bytes.prefix(length)))
+                bytes = Data(bytes.dropFirst(length))
+                self.length = nil
+            }
+            // Blank lines can stand between a picture and the next head.
+            bytes = Data(bytes.drop { $0 == 13 || $0 == 10 })
+            guard let end = bytes.range(of: Data("\r\n\r\n".utf8)) else {
+                if bytes.count > Self.largestHead { throw SensorError("the phone's answer is not a stream of pictures") }
+                return pictures
+            }
+            let head = String(decoding: bytes[..<end.lowerBound], as: UTF8.self).lowercased().components(separatedBy: "\r\n")
+            bytes = Data(bytes[end.upperBound...])
+            func value(_ name: String) -> String? {
+                head.first { $0.hasPrefix(name + ":") }.map { $0.dropFirst(name.count + 1).trimmingCharacters(in: .whitespaces) }
+            }
+            if answered {
+                guard let count = value("content-length").flatMap({ Int($0) }), (1...Self.largestPicture).contains(count) else {
+                    throw SensorError("the phone's stream does not give the length of each picture")
+                }
+                length = count
+            } else {
+                let status = head[0].split(separator: " ")
+                guard status.count >= 2, status[0].hasPrefix("http/"), status[1] == "200",
+                      value("content-type")?.hasPrefix("multipart/") == true else {
+                    throw SensorError("the phone's answer is not a stream of pictures")
+                }
+                answered = true
+                if value("transfer-encoding") == "chunked" {
+                    chunks = Chunks()
+                    bytes = try chunks?.add(bytes) ?? Data()
+                }
+            }
+        }
+    }
+
+    /// Takes HTTP's chunks apart: a line with a length in hexadecimal, that many bytes, and a line's end.
+    private struct Chunks {
+        private var bytes = Data()
+        private var left = 0
+
+        mutating func add(_ new: Data) throws -> Data {
+            bytes.append(new)
+            var open = Data()
+            while !bytes.isEmpty {
+                if left > 0 {
+                    let part = bytes.prefix(left)
+                    left -= part.count
+                    open.append(part)
+                    bytes = Data(bytes.dropFirst(part.count))
+                    continue
+                }
+                // The end of the chunk before stands in front of the next length.
+                let start = bytes.first == 13 ? 2 : 0
+                guard let end = bytes.dropFirst(start).firstIndex(of: 10) else {
+                    if bytes.count > 100 { throw SensorError("the phone's answer is not a stream of pictures") }
+                    break
+                }
+                let line = String(decoding: bytes[start..<end], as: UTF8.self).prefix { $0.isHexDigit }
+                guard let count = Int(line, radix: 16), count > 0 else { throw SensorError("the phone ended its stream") }
+                left = count
+                bytes = Data(bytes.dropFirst(end + 1))
+            }
+            return open
+        }
+    }
 }
 
 /// Follows the lights from frame to frame. A rate is reported once it has been shown for 0.16 s, over frames no
@@ -133,8 +250,8 @@ struct LightReader {
     mutating func read(_ frame: Frame, at: TimeInterval, profile: SensorProfile.Camera) -> LightReading? {
         if at - lastFrame > 0.25 { rate = nil }
         lastFrame = at
-        guard let match = profile.classify(lockBrightness: frame.brightness(profile.lock),
-                                           levels: profile.indicators.map { frame.brightness($0.region) }) else {
+        guard let match = profile.classify(lockBrightness: profile.lock.map(frame.brightness),
+                                           levels: profile.indicators.map(frame.level)) else {
             rate = nil
             return nil
         }
@@ -192,8 +309,9 @@ struct DACCheck {
         let click: TimeInterval?
     }
 
-    /// How long the DAC has to show the rate.
-    static let window: TimeInterval = 2
+    /// How long the DAC has to show the rate. The first one tried, a Schiit Yggdrasil seen through a phone, took 1.0
+    /// to 1.7 seconds, the pictures' way to the Mac and the 0.16 seconds of a reading included.
+    static let window: TimeInterval = 3
 
     let previousRate: Int
     let rate: Int

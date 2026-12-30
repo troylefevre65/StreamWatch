@@ -4,6 +4,15 @@ Notable changes to StreamWatch. The format follows [Keep a Changelog](https://ke
 
 ## [Unreleased]
 
+### Added
+
+- **The DAC sensors read a rate that is shown by several lights together,** as a Schiit Yggdrasil does, and need no lock light where the DAC has none.
+- **An Android phone on a USB cable can be the camera.** `streamwatch-sensors look <profile>` shows what it sees of the lights. **Seen** on Dec 30, 2026 with macOS 27.3.1 and one DAC: 14 changes of rate between 44.1, 48, 96 and 192 kHz, each confirmed by the lights.
+
+### Changed
+
+- The lights have three seconds to come to a new rate, where they had two. They took up to 1.7.
+
 ## [0.6.1] - 2026-12-29
 
 What the agent's model can reach is narrower, in three places. On the Mac, run `mac/install.sh` again: the gate that answers the agent is a file in `~/streamwatch`, and it is the installer that puts the new one there. Then restart the agent.

@@ -139,7 +139,13 @@ enum SensorEvent {
 }
 
 /// One camera or one microphone, on a queue of its own. It hands on readings, never a picture or a sound.
-final class HardwareCapture: NSObject, @unchecked Sendable {
+protocol SensorCapture: AnyObject {
+    func start()
+    func stop()
+}
+
+/// A camera or a microphone that macOS knows.
+final class HardwareCapture: NSObject, SensorCapture, @unchecked Sendable {
     enum Configuration {
         case camera(SensorProfile.Camera)
         case microphone(SensorProfile.Microphone)
@@ -148,7 +154,7 @@ final class HardwareCapture: NSObject, @unchecked Sendable {
             switch self { case .camera: .video; case .microphone: .audio }
         }
 
-        var deviceID: String {
+        var deviceID: String? {
             switch self { case let .camera(profile): profile.deviceID; case let .microphone(profile): profile.deviceID }
         }
 
@@ -158,14 +164,14 @@ final class HardwareCapture: NSObject, @unchecked Sendable {
     }
 
     private let configuration: Configuration
-    private let handler: (HardwareCapture, SensorEvent) -> Void
+    private let handler: (SensorCapture, SensorEvent) -> Void
     private let queue = DispatchQueue(label: "com.streamwatch.sensors.capture", qos: .utility)
     // The session, the observers and the reader belong to the queue, sample callbacks included.
     private var session: AVCaptureSession?
     private var observers: [NSObjectProtocol] = []
     private var lights = LightReader()
 
-    init(_ configuration: Configuration, handler: @escaping (HardwareCapture, SensorEvent) -> Void) {
+    init(_ configuration: Configuration, handler: @escaping (SensorCapture, SensorEvent) -> Void) {
         self.configuration = configuration
         self.handler = handler
     }
@@ -290,11 +296,24 @@ extension HardwareCapture: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptu
 final class Watcher {
     private final class Sensor {
         let configuration: HardwareCapture.Configuration
-        var capture: HardwareCapture?
+        var capture: SensorCapture?
         var retryAt: TimeInterval = 0
         var problem: String?
 
         init(_ configuration: HardwareCapture.Configuration) { self.configuration = configuration }
+
+        /// macOS guards its own cameras and microphones. A phone's pictures come from the phone's app.
+        var needsPermission: Bool {
+            if case let .camera(profile) = configuration { return profile.phone == nil }
+            return true
+        }
+
+        func makeCapture(_ handler: @escaping (SensorCapture, SensorEvent) -> Void) -> SensorCapture {
+            if case let .camera(profile) = configuration, let phone = profile.phone {
+                return PhoneCapture(profile, phone: phone, handler: handler)
+            }
+            return HardwareCapture(configuration, handler: handler)
+        }
     }
 
     /// The DAC can fall silent while its rate changes, so a short silence does not end the watch.
@@ -345,14 +364,14 @@ final class Watcher {
         }
         store.health(status == noErr ? "watching the profile's DAC" : "the DAC's rate cannot be followed (status \(status))")
         // Asked here, so that macOS never asks on behalf of a DAC that is not there. It asks once.
-        for sensor in sensors where AVCaptureDevice.authorizationStatus(for: sensor.configuration.mediaType) == .notDetermined {
+        for sensor in sensors where sensor.needsPermission && AVCaptureDevice.authorizationStatus(for: sensor.configuration.mediaType) == .notDetermined {
             AVCaptureDevice.requestAccess(for: sensor.configuration.mediaType) { _ in }
         }
     }
 
     private func startSensors(_ now: TimeInterval) {
         for sensor in sensors where sensor.capture == nil && now >= sensor.retryAt {
-            let capture = HardwareCapture(sensor.configuration) { [weak self, weak sensor] capture, event in
+            let capture = sensor.makeCapture { [weak self, weak sensor] capture, event in
                 DispatchQueue.main.async {
                     // A capture that was stopped can still have an event on its way.
                     guard let self, let sensor, sensor.capture === capture else { return }
@@ -364,7 +383,7 @@ final class Watcher {
         }
     }
 
-    private func stopSensors() {
+    func stopSensors() {
         for sensor in sensors {
             sensor.capture?.stop()
             sensor.capture = nil
