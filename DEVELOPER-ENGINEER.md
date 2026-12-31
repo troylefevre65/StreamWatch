@@ -132,7 +132,7 @@ For a lossy rendition, displaying no depth is a `match` and displaying one is a 
 
 ## The week's masters
 
-RateCue reads in Music's log how loud a track was mastered, and gives it in its snapshot after 0.11.3. [RateCue's guide](https://github.com/troylefevre65/RateCue/blob/main/DEVELOPER-ENGINEER.md#how-a-track-was-mastered) says where the numbers come from and why its lines are where they are. The collector stores five more fields of the snapshot for it, and a change of one of them alone is a new row:
+RateCue reads in Music's log how loud a track was mastered, and gives it in its snapshot since 0.11.4. [RateCue's guide](https://github.com/troylefevre65/RateCue/blob/main/DEVELOPER-ENGINEER.md#how-a-track-was-mastered) says where the numbers come from and why its lines are where they are. The collector stores five more fields of the snapshot for it, and a change of one of them alone is a new row:
 
 | Column of `ratecue_status` | In the snapshot | What it is |
 | --- | --- | --- |
@@ -227,6 +227,8 @@ Core Audio's nominal rate is what the Mac has set. Many DACs show with a light o
 ```
 
 The numbers here only show the form. `mac/install-sensors.sh devices` lists the identifiers. `deviceUID` is the output device as Core Audio knows it: where a converter sits between the Mac and the DAC, that is the converter, and the lights and the relay are still the DAC's. A region is given in fractions of the camera's picture, which is 640 by 480 where the camera allows it, from the top left. Two to sixteen rates can be named. `confidence` is the share of trials, kept apart from the ones used to find the numbers, in which that light was read right. The camera or the microphone can be left out. Without the camera no rate is confirmed, because a click says that something changed and not what. There is no tool yet that finds these numbers.
+
+**The next two are in `main` and not in 0.6.1.**
 
 **A DAC that shows a rate by several lights together** has `regions`, a list of up to four, in place of `region`. The Yggdrasil has one light for 44.1 or 48 and one for the multiple, so 192 kHz is the lights "48" and "x4". The level of a rate is that of its darkest light. `lock` can be left out for a DAC without such a light. Make a region as large as a lit light looks. In a small one a dark light beside a lit one was nearly as bright, by the glow; over the whole light it was 0.6 to 0.9.
 
