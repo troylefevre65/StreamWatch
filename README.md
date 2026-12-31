@@ -61,7 +61,7 @@ The collector also measures how well the next track's format could have been pre
 
 ## The week's masters
 
-A record can be mastered so loud that its peaks are pressed flat, and no sample rate and no bit depth gives back what that took. RateCue calls such a track out while it plays, after 0.11.3. StreamWatch keeps what RateCue said and makes a page of the last seven days from it: the loudest masters, the ones with the most dynamics, what Music turned each of them to, and how many of its bits got through.
+A record can be mastered so loud that its peaks are pressed flat, and no sample rate and no bit depth gives back what that took. RateCue calls such a track out while it plays, since its 0.11.4. StreamWatch keeps what RateCue said and makes a page of the last seven days from it: the loudest masters, the ones with the most dynamics, what Music turned each of them to, and how many of its bits got through.
 
 ```bash
 open ~/streamwatch/masters.html
@@ -150,7 +150,11 @@ It cannot get a shell, write files, inspect arbitrary preference domains, change
 
 ### Optional: watch the DAC itself
 
-Core Audio's sample rate is what the Mac has set. Many DACs show with a light of their own which rate they have locked to, and click a relay when it changes. With a camera pointed at those lights, and a microphone near the relay if you like, StreamWatch checks each change of the DAC's rate against what the DAC did. The camera can be an Android phone on a USB cable. This came from RateCue. One real DAC has been watched so far, for 14 changes of rate.
+Core Audio's sample rate is what the Mac has set. Many DACs show with a light of their own which rate they have locked to, and click a relay when it changes. With a camera pointed at those lights, and a microphone near the relay if you like, StreamWatch checks each change of the DAC's rate against what the DAC did. The camera can be an Android phone on a USB cable. This came from RateCue.
+
+**A phone as the camera, and a DAC that shows a rate by several lights together, are not in 0.6.1.** Both are in `main`, and come with the next release.
+
+One real DAC has been watched so far, for 14 changes of rate.
 
 It needs a profile of your DAC: where in the camera's picture each light is, and what a click of the relay sounds like. [The DAC sensors](DEVELOPER-ENGINEER.md#the-dac-sensors) describes it.
 
