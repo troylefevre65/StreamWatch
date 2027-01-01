@@ -73,6 +73,6 @@ The Mac installer uses user-scoped directories, a mode-600 authorized-keys file 
 
 ## Reporting a vulnerability
 
-Report a vulnerability privately, and not in a public issue. StreamWatch shares [RateCue's private form at GitHub](https://github.com/troylefevre65/RateCue/security/advisories/new): begin the title with StreamWatch. Leave out credentials, raw databases and private paths there too.
+Report a vulnerability privately, and not in a public issue. StreamWatch shares [RateCue's private form at GitHub](https://github.com/troylefevre65/RateCue/security/advisories/new): begin the title with StreamWatch. Without a GitHub account, write to [ratecue@icloud.com](mailto:ratecue@icloud.com) instead, with StreamWatch in the subject. Leave out credentials, raw databases and private paths there too.
 
 Include the affected commit, reproduction, access boundary and impact. Redact personal track, host, network and device data.
